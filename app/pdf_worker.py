@@ -12,7 +12,7 @@ from PySide6.QtCore import QThread, Signal
 
 from .config import PdfConfig
 from .pdf_locator import find_pdf, guess_pdf_name, locate
-from .pdf_patch import PatchResult, patch_pdf
+from .pdf_patch import PatchResult, default_output_path, patch_pdf
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +61,16 @@ class PdfPatchWorker(QThread):
             self.failed.emit("无法定位到该段落在 PDF 中的位置")
             return
 
-        result: PatchResult = patch_pdf(location, self._translated_text, dpi=self._cfg.render_dpi)
+        target = default_output_path(path)
+        # 已有 _zh.pdf 时继续叠加，避免多次翻译互相覆盖
+        base = target if target.exists() else None
+        result: PatchResult = patch_pdf(
+            location,
+            self._translated_text,
+            target,
+            dpi=self._cfg.render_dpi,
+            style=self._cfg.patch_mode,
+            base_path=base,
+        )
         log.info("PDF 回贴完成：%s", result.output_path)
         self.succeeded.emit(result)

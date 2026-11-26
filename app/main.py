@@ -5,18 +5,21 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog
 
 from .config import AppConfig, load_config, resolve_api_key
 from .hotkey import HotkeyManager, normalize_hotkey
 from .logging_setup import install_excepthook
 from .ocr_engine import STATUS_ERROR, STATUS_LOADING, OcrEngine
 from .paths import CONFIG_PATH
+from .pdf_locator import find_pdf, guess_pdf_name, locate_by_text
 from .pdf_worker import PdfPatchWorker
 from .popup import ResultPopup
+from .sticky_note import StickyNoteDialog
 from .screenshot import SelectionController, SelectionResult
 from .settings import SettingsDialog
 from .storage import append_history, build_record, new_record_id, save_screenshot
@@ -48,6 +51,7 @@ class AppController(QObject):
         self._last_image = None
         self._translated_text = ""
         self._patch_worker: PdfPatchWorker | None = None
+        self._last_pdf_path: str = ""
 
         self._tray = Tray(self)
         self._hotkey = HotkeyManager(self)
@@ -83,6 +87,7 @@ class AppController(QObject):
         self._popup.copy_requested.connect(self._on_copy)
         self._popup.cancel_requested.connect(self._on_cancel)
         self._popup.retry_requested.connect(self._on_retry)
+        self._popup.sticky_requested.connect(self._on_sticky_requested)
 
     # ---------------------------------------------------------- 启动
     def start(self) -> None:
@@ -237,6 +242,56 @@ class AppController(QObject):
         self._tray.notify("快捷键异常", message, error=True)
 
     # ---------------------------------------------------------- PDF 回贴
+    def _on_sticky_requested(self) -> None:
+        """手动贴便签：先锁定 PDF 与页码，位置大小交给用户拖。"""
+        if not self._translated_text.strip():
+            return
+
+        pdf_path = self._resolve_pdf_path()
+        if pdf_path is None:
+            return
+        self._last_pdf_path = str(pdf_path)
+
+        page_index = 0
+        initial_rect = None
+        if self._source_text:
+            try:
+                location = locate_by_text(str(pdf_path), self._source_text)
+            except Exception as exc:
+                log.warning("定位失败，进入手动放置：%s", exc)
+                location = None
+            if location is not None:
+                page_index = location.page_index
+                initial_rect = location.rect
+
+        self._popup.hide()
+        dialog = StickyNoteDialog(
+            pdf_path,
+            self._translated_text,
+            page_index=page_index,
+            initial_rect=initial_rect,
+            style=self._cfg.pdf.patch_mode,
+        )
+        if dialog.exec() and dialog.result_path is not None:
+            self._tray.notify("已贴便签", dialog.result_path.name)
+
+    def _resolve_pdf_path(self) -> Path | None:
+        name = guess_pdf_name(self._source_window)
+        if name:
+            found = find_pdf(name, self._cfg.pdf.dirs)
+            if found is not None:
+                return found
+        if self._last_pdf_path and Path(self._last_pdf_path).exists():
+            return Path(self._last_pdf_path)
+
+        path, _ = QFileDialog.getOpenFileName(
+            None, "选择这次截图对应的 PDF", str(Path.home()), "PDF 文件 (*.pdf)"
+        )
+        if not path:
+            return None
+        self._cfg.pdf.dirs = list({*self._cfg.pdf.dirs, str(Path(path).parent)})
+        return Path(path)
+
     def _maybe_patch_pdf(self) -> None:
         """只有配置了论文目录才会尝试，避免无意义的扫描。"""
         if not self._cfg.pdf.dirs:

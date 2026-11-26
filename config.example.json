@@ -15,7 +15,7 @@
   },
   "pdf": {
     "dirs": [],
-    "patch_mode": "cover",
+    "patch_mode": "note",
     "auto_patch": false,
     "render_dpi": 300
   },

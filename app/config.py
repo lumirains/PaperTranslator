@@ -100,7 +100,7 @@ class OCRConfig:
 @dataclass
 class PdfConfig:
     dirs: list[str] = field(default_factory=list)
-    patch_mode: str = "cover"  # cover / beside
+    patch_mode: str = "note"  # note / mini / cover
     auto_patch: bool = False
     render_dpi: int = 300
 

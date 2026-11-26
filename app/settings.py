@@ -155,6 +155,14 @@ class SettingsDialog(QDialog):
         dir_hint.setWordWrap(True)
         layout.addWidget(dir_hint)
 
+        # 便签样式
+        layout.addWidget(self._label("便签样式", card))
+        self._patch_style = QComboBox(card)
+        self._patch_style.addItem("便签（浅黄底，像便利贴）", "note")
+        self._patch_style.addItem("极简（白底蓝边）", "mini")
+        self._patch_style.addItem("覆盖原文（纯白底）", "cover")
+        layout.addWidget(self._patch_style)
+
         # 错误提示
         self._error = QLabel("", card)
         self._error.setObjectName("Error")
@@ -200,6 +208,8 @@ class SettingsDialog(QDialog):
         self._hotkey.setText(normalize_hotkey(self._cfg.hotkey) if self._cfg.hotkey else "Alt+Q")
         self._proxy.setText(self._cfg.proxy)
         self._pdf_dirs.setText(";".join(self._cfg.pdf.dirs))
+        style_index = self._patch_style.findData(self._cfg.pdf.patch_mode)
+        self._patch_style.setCurrentIndex(max(0, style_index))
         self._apply_preset_hint(llm.provider)
         self._apply_enabled_state(llm.provider)
 
@@ -240,6 +250,7 @@ class SettingsDialog(QDialog):
         cfg.pdf.dirs = [
             part.strip() for part in self._pdf_dirs.text().split(";") if part.strip()
         ]
+        cfg.pdf.patch_mode = str(self._patch_style.currentData() or "note")
 
         hotkey_text = self._hotkey.text().strip()
         try:

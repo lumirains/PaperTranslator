@@ -34,6 +34,31 @@ BG_COLOR = (255, 255, 255)
 PADDING_PT = 2.0
 
 
+@dataclass(frozen=True)
+class NoteStyle:
+    """便签外观。
+
+    cover：白底覆盖原文，用于自动定位后的原位替换；
+    note：浅黄底 + 细边框 + 圆角，像真正的便利贴，可贴在页面任意位置；
+    mini：白底蓝边，视觉更轻。
+    """
+
+    key: str
+    label: str
+    bg: tuple[int, int, int]
+    fg: tuple[int, int, int]
+    border: tuple[int, int, int] | None
+    radius_pt: float
+    padding_pt: float
+
+
+NOTE_STYLES: dict[str, NoteStyle] = {
+    "note": NoteStyle("note", "便签", (255, 248, 222), (58, 48, 28), (226, 196, 118), 5.0, 6.0),
+    "mini": NoteStyle("mini", "极简", (255, 255, 255), TEXT_COLOR, (91, 140, 255), 4.0, 5.0),
+    "cover": NoteStyle("cover", "覆盖原文", (255, 255, 255), TEXT_COLOR, None, 0.0, 2.0),
+}
+
+
 @dataclass
 class PatchResult:
     output_path: Path
@@ -91,20 +116,40 @@ def render_translation_image(
     height_pt: float,
     dpi: int = 300,
     font_size_pt: float | None = None,
-    bg: tuple[int, int, int] = BG_COLOR,
-    fg: tuple[int, int, int] = TEXT_COLOR,
+    style: str = "note",
 ) -> tuple[Image.Image, float, int]:
-    """把译文渲染成与 bbox 等尺寸的图片，返回 (image, 实际字号, 行数)。"""
+    """把译文渲染成与 bbox 等尺寸的图片，返回 (image, 实际字号, 行数)。
+
+    圆角便签用 RGBA 输出，写入 PDF 时靠 mask 保留圆角外的透明区域。
+    """
+    st = NOTE_STYLES.get(style, NOTE_STYLES["note"])
     scale = dpi / 72.0
+    # 传入负尺寸说明上游坐标算错了，这里兜底成正数，避免渲染出畸形大图
+    width_pt = max(4.0, abs(float(width_pt)))
+    height_pt = max(4.0, abs(float(height_pt)))
     width_px = max(8, int(round(width_pt * scale)))
     height_px = max(8, int(round(height_pt * scale)))
-    padding = max(1, int(round(PADDING_PT * scale)))
+    padding = max(1, int(round(st.padding_pt * scale)))
     usable_w = max(4, width_px - padding * 2)
     usable_h = max(4, height_px - padding * 2)
 
     font_path = find_chinese_font()
-    image = Image.new("RGB", (width_px, height_px), bg)
-    draw = ImageDraw.Draw(image)
+
+    if st.radius_pt > 0:
+        image = Image.new("RGBA", (width_px, height_px), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        radius = max(2, int(round(st.radius_pt * scale)))
+        border_width = max(1, int(round(0.9 * scale))) if st.border else 0
+        draw.rounded_rectangle(
+            (0, 0, width_px - 1, height_px - 1),
+            radius=radius,
+            fill=(*st.bg, 255),
+            outline=(*st.border, 255) if st.border else None,
+            width=border_width,
+        )
+    else:
+        image = Image.new("RGB", (width_px, height_px), st.bg)
+        draw = ImageDraw.Draw(image)
 
     # 从「bbox 短边的一半」开始按 0.88 递减，找到第一个能完整放下的字号。
     # 直接用 height*0.72 起步会得到荒谬的大字号（bbox 矮时尤其明显）。
@@ -145,7 +190,8 @@ def render_translation_image(
         if y + chosen_line_height > height_px - padding + 1:
             truncated = True
             break
-        draw.text((padding, y), line, font=font, fill=fg)
+        fill = (*st.fg, 255) if image.mode == "RGBA" else st.fg
+        draw.text((padding, y), line, font=font, fill=fill)
         y += chosen_line_height
         drawn += 1
 
@@ -190,7 +236,8 @@ def build_overlay(
         bottom,
         width=width,
         height=height,
-        mask=None,
+        # RGBA 便签依赖 alpha 通道保留圆角，RGB 图不需要 mask
+        mask="auto" if image.mode == "RGBA" else None,
         preserveAspectRatio=False,
     )
     pdf.showPage()
@@ -208,8 +255,14 @@ def patch_pdf(
     text: str,
     output_path: str | Path | None = None,
     dpi: int = 300,
+    style: str = "note",
+    base_path: str | Path | None = None,
 ) -> PatchResult:
-    """把译文贴到 PDF 指定页的指定矩形，另存为新文件，绝不修改原文件。"""
+    """把译文贴到 PDF 指定页的指定矩形，另存为新文件，绝不修改原文件。
+
+    base_path 用于「多次贴便签」：传入已存在的 _zh.pdf，新便签会叠加在它上面，
+    而不是每次都从原始 PDF 重来。
+    """
     from pypdf import PdfReader, PdfWriter
 
     if not text.strip():
@@ -220,14 +273,23 @@ def patch_pdf(
     if target.resolve() == source.resolve():
         raise ValueError("输出路径不能与原文件相同")
 
-    rect = expand_rect(location.rect, location.page_size, margin=1.5)
+    base = Path(base_path) if base_path and Path(base_path).exists() else source
+
+    if style == "cover":
+        rect = expand_rect(location.rect, location.page_size, margin=1.5)
+    else:
+        rect = location.rect
+
+    if rect[2] - rect[0] < 4 or rect[3] - rect[1] < 4:
+        raise ValueError(f"便签矩形无效：{tuple(round(v, 1) for v in rect)}")
+
     image, font_size, line_count = render_translation_image(
-        text, rect[2] - rect[0], rect[3] - rect[1], dpi=dpi
+        text, rect[2] - rect[0], rect[3] - rect[1], dpi=dpi, style=style
     )
     overlay_bytes = build_overlay(image, rect, location.page_size)
 
     # pypdf 7 起，merge 的页面必须先 attach 到 writer，否则 replace_contents 会拒绝执行
-    writer = PdfWriter(clone_from=str(source))
+    writer = PdfWriter(clone_from=str(base))
     page_total = len(writer.pages)
     if not 0 <= location.page_index < page_total:
         raise IndexError(f"页码超出范围：{location.page_index}，共 {page_total} 页")

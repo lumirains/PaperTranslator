@@ -31,6 +31,7 @@ class ResultPopup(QWidget):
     copy_requested = Signal()
     cancel_requested = Signal()
     retry_requested = Signal()
+    sticky_requested = Signal()
     closed = Signal()
 
     def __init__(self, width: int = 460, max_height: int = 620, parent: QWidget | None = None) -> None:
@@ -78,6 +79,11 @@ class ResultPopup(QWidget):
         self._model_label.setObjectName("Meta")
         header.addWidget(self._model_label)
         header.addStretch(1)
+
+        self._btn_sticky = self._ghost_button("▤", "贴到 PDF 上（手动放置便签）")
+        self._btn_sticky.clicked.connect(self.sticky_requested.emit)
+        self._btn_sticky.setEnabled(False)
+        header.addWidget(self._btn_sticky)
 
         self._btn_pin = self._ghost_button("⌖", "固定窗口（不自动隐藏）", checkable=True)
         self._btn_pin.toggled.connect(self._on_pin_toggled)
@@ -145,6 +151,7 @@ class ResultPopup(QWidget):
         self._btn_cancel.show()
         self._btn_retry.hide()
         self._btn_copy.setEnabled(False)
+        self._btn_sticky.setEnabled(False)
         self._dots = 0
         self._browser.setPlainText("正在翻译…")
         self._set_body_height(72)
@@ -159,6 +166,7 @@ class ResultPopup(QWidget):
         self._btn_cancel.show()
         self._btn_retry.hide()
         self._btn_copy.setEnabled(False)
+        self._btn_sticky.setEnabled(False)
         self._dots = 0
         self._browser.setPlainText("正在识别文字…")
         self._set_body_height(72)
@@ -174,6 +182,7 @@ class ResultPopup(QWidget):
         self._btn_cancel.hide()
         self._btn_retry.hide()
         self._btn_copy.setEnabled(bool(self._draft))
+        self._btn_sticky.setEnabled(bool(self._draft))
 
         if _MD_PATTERN.search(self._draft):
             try:
@@ -197,6 +206,7 @@ class ResultPopup(QWidget):
         self._btn_cancel.hide()
         self._btn_retry.setVisible(bool(retryable))
         self._btn_copy.setEnabled(False)
+        self._btn_sticky.setEnabled(False)
         self._present()
 
     def _tick_loading(self) -> None:

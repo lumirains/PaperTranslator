@@ -61,7 +61,7 @@ def main() -> int:
     )
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    result = patch_pdf(location, DEMO_TRANSLATION, OUT_DIR / "clip_page1_zh.pdf")
+    result = patch_pdf(location, DEMO_TRANSLATION, OUT_DIR / "clip_page1_zh.pdf", style="cover")
     print(f"回贴完成：{result.output_path}（字号 {result.font_size_pt:.1f}pt，{result.line_count} 行）")
 
     before = render_page(PDF, location.page_index, 110)
