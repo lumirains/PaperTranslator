@@ -144,6 +144,17 @@ class SettingsDialog(QDialog):
         self._proxy.setPlaceholderText("http://127.0.0.1:7897")
         layout.addWidget(self._proxy)
 
+        # 论文目录
+        layout.addWidget(self._label("论文目录（多个用 ; 分隔）", card))
+        self._pdf_dirs = QLineEdit(card)
+        self._pdf_dirs.setPlaceholderText(r"D:\papers;E:\reading")
+        layout.addWidget(self._pdf_dirs)
+
+        dir_hint = QLabel("配置后，翻译成功时会自动把译文贴回对应的 PDF", card)
+        dir_hint.setObjectName("Hint")
+        dir_hint.setWordWrap(True)
+        layout.addWidget(dir_hint)
+
         # 错误提示
         self._error = QLabel("", card)
         self._error.setObjectName("Error")
@@ -188,6 +199,7 @@ class SettingsDialog(QDialog):
         self._model.setText(llm.model)
         self._hotkey.setText(normalize_hotkey(self._cfg.hotkey) if self._cfg.hotkey else "Alt+Q")
         self._proxy.setText(self._cfg.proxy)
+        self._pdf_dirs.setText(";".join(self._cfg.pdf.dirs))
         self._apply_preset_hint(llm.provider)
         self._apply_enabled_state(llm.provider)
 
@@ -225,6 +237,9 @@ class SettingsDialog(QDialog):
         cfg.llm.api_key = self._api_key.text().strip()
         cfg.llm.model = self._model.text().strip()
         cfg.proxy = self._proxy.text().strip()
+        cfg.pdf.dirs = [
+            part.strip() for part in self._pdf_dirs.text().split(";") if part.strip()
+        ]
 
         hotkey_text = self._hotkey.text().strip()
         try:

@@ -252,10 +252,34 @@ class _OcrWorker(QThread):
     def _infer(self, image_rgb: np.ndarray) -> list[OcrLine]:
         if image_rgb.ndim == 3 and image_rgb.shape[2] == 4:
             image_rgb = image_rgb[:, :, :3]
+
+        # 屏幕上的小字直接识别容易错，短边放大一次收益明显
+        scale = 1.0
+        height, width = image_rgb.shape[:2]
+        if 0 < max(height, width) < 700:
+            try:
+                import cv2
+
+                scale = 2.0
+                image_rgb = cv2.resize(
+                    image_rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+                )
+            except Exception as exc:
+                log.warning("预处理放大失败，按原尺寸识别：%s", exc)
+                scale = 1.0
+
         # RapidOCR 内部按 OpenCV 习惯处理 BGR
         bgr = np.ascontiguousarray(image_rgb[:, :, ::-1])
         raw = self._engine(bgr)
-        return _to_lines(raw)
+        lines = _to_lines(raw)
+
+        if scale != 1.0:
+            for line in lines:
+                line.x1 /= scale
+                line.x2 /= scale
+                line.y1 /= scale
+                line.y2 /= scale
+        return lines
 
 
 class OcrEngine(QObject):

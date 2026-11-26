@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer
@@ -14,6 +15,7 @@ from .hotkey import HotkeyManager, normalize_hotkey
 from .logging_setup import install_excepthook
 from .ocr_engine import STATUS_ERROR, STATUS_LOADING, OcrEngine
 from .paths import CONFIG_PATH
+from .pdf_worker import PdfPatchWorker
 from .popup import ResultPopup
 from .screenshot import SelectionController, SelectionResult
 from .settings import SettingsDialog
@@ -43,6 +45,9 @@ class AppController(QObject):
         self._source_window = ""
         self._ocr_request = -1
         self._last_error = ""
+        self._last_image = None
+        self._translated_text = ""
+        self._patch_worker: PdfPatchWorker | None = None
 
         self._tray = Tray(self)
         self._hotkey = HotkeyManager(self)
@@ -136,7 +141,9 @@ class AppController(QObject):
         self._record_id = new_record_id()
         self._source_window = result.source_window
         self._source_text = ""
+        self._translated_text = ""
         self._last_error = ""
+        self._last_image = result.image
 
         # 先把图落盘，避免后续任何失败导致原始素材丢失
         self._shot_path = save_screenshot(result.image, self._record_id)
@@ -183,8 +190,10 @@ class AppController(QObject):
 
     def _on_translate_finished(self, _request_id: int, text: str) -> None:
         self._state = STATE_IDLE
+        self._translated_text = text
         self._popup.show_result(text, self._model_text())
         self._persist(translated=text)
+        self._maybe_patch_pdf()
 
     def _on_translate_failed(self, _request_id: int, message: str, retryable: bool) -> None:
         self._state = STATE_IDLE
@@ -227,6 +236,60 @@ class AppController(QObject):
     def _on_hotkey_error(self, message: str) -> None:
         self._tray.notify("快捷键异常", message, error=True)
 
+    # ---------------------------------------------------------- PDF 回贴
+    def _maybe_patch_pdf(self) -> None:
+        """只有配置了论文目录才会尝试，避免无意义的扫描。"""
+        if not self._cfg.pdf.dirs:
+            return
+        if self._last_image is None or not self._source_text or not self._translated_text:
+            return
+        if self._patch_worker is not None and self._patch_worker.isRunning():
+            return
+
+        worker = PdfPatchWorker(
+            self._cfg.pdf,
+            self._source_window,
+            self._source_text,
+            self._translated_text,
+            self._last_image,
+            self,
+        )
+        worker.succeeded.connect(self._on_patch_succeeded)
+        worker.failed.connect(self._on_patch_failed)
+        worker.skipped.connect(self._on_patch_skipped)
+        worker.finished.connect(self._on_patch_finished)
+        self._patch_worker = worker
+        worker.start()
+        log.info("开始尝试 PDF 回贴")
+
+    def _on_patch_succeeded(self, result) -> None:
+        self._tray.notify(
+            "已贴回 PDF",
+            f"{result.output_path.name} 第 {result.page_index + 1} 页",
+        )
+        try:
+            append_history(
+                {
+                    "kind": "pdf_patch",
+                    "record_id": self._record_id,
+                    "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "output": str(result.output_path),
+                    "page": result.page_index + 1,
+                    "rect": [round(v, 2) for v in result.rect],
+                }
+            )
+        except Exception:
+            log.exception("写入回贴记录失败")
+
+    def _on_patch_failed(self, message: str) -> None:
+        log.warning("PDF 回贴失败：%s", message)
+
+    def _on_patch_skipped(self, message: str) -> None:
+        log.info("跳过 PDF 回贴：%s", message)
+
+    def _on_patch_finished(self) -> None:
+        self._patch_worker = None
+
     # ---------------------------------------------------------- 存档
     def _persist(self, translated: str = "", error: str = "") -> None:
         if not self._record_id:
@@ -263,6 +326,8 @@ class AppController(QObject):
             self._hotkey.unbind()
         except Exception:
             pass
+        if self._patch_worker is not None and self._patch_worker.isRunning():
+            self._patch_worker.wait(3000)
         self._translator.shutdown()
         self._ocr.shutdown()
         self._app.quit()
