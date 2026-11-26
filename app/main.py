@@ -283,6 +283,8 @@ class AppController(QObject):
 
     def _on_patch_failed(self, message: str) -> None:
         log.warning("PDF 回贴失败：%s", message)
+        # 只会在「找到了 PDF 但页面里对不上」时触发，值得提示一次
+        self._tray.notify("未能贴回 PDF", f"{message}，可放大页面后重新框选")
 
     def _on_patch_skipped(self, message: str) -> None:
         log.info("跳过 PDF 回贴：%s", message)
