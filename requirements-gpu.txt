@@ -1,0 +1,18 @@
+# 文献翻译工具 - GPU 加速依赖（可选）
+#
+# 前置步骤（重要）：
+#   1. 先卸载 CPU 版，两者不能共存：
+#        pip uninstall -y onnxruntime onnxruntime-gpu
+#   2. 再安装：
+#        pip install -r requirements-gpu.txt
+#
+# 说明：
+#   onnxruntime-gpu[cuda,cudnn] 会通过 pip 自带 CUDA 12.8 运行时与 cuDNN 9，
+#   不需要安装 CUDA Toolkit，也不冲突于系统里已有的 CUDA 11.8。
+#   只要求 NVIDIA 驱动 >= 527.41（RTX 3090 用 570+ 更稳）。
+#
+#   装完后重新启动程序，托盘状态会自动从 "CPU" 变为 "GPU"，无需改代码。
+#   若初始化失败，程序会自动降级回 CPU 并在托盘提示原因。
+
+-r requirements.txt
+onnxruntime-gpu[cuda,cudnn]>=1.21

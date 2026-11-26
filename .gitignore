@@ -1,0 +1,45 @@
+# ---- 隐私与配置（绝不提交）----
+config.json
+*.local.json
+.env
+.env.*
+
+# ---- 运行产物 ----
+shots/
+logs/
+data/
+output/
+sample_output/
+*.log
+
+# ---- 论文原件（版权与隐私，绝不提交）----
+*.pdf
+!docs/**/*.pdf
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+ENV/
+
+# ---- 打包 ----
+*.spec
+
+# ---- 编辑器与系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 测试缓存 ----
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
