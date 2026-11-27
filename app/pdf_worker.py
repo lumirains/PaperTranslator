@@ -11,8 +11,9 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from .config import PdfConfig
+from .notes import Note, get_store, new_note_id
 from .pdf_locator import find_pdf, guess_pdf_name, locate
-from .pdf_patch import PatchResult, default_output_path, patch_pdf
+from .pdf_patch import PatchResult, build_annotated_pdf, render_translation_image
 
 log = logging.getLogger(__name__)
 
@@ -61,16 +62,37 @@ class PdfPatchWorker(QThread):
             self.failed.emit("无法定位到该段落在 PDF 中的位置")
             return
 
-        target = default_output_path(path)
-        # 已有 _zh.pdf 时继续叠加，避免多次翻译互相覆盖
-        base = target if target.exists() else None
-        result: PatchResult = patch_pdf(
-            location,
+        store = get_store()
+        note_id = new_note_id()
+        image, font_size, lines = render_translation_image(
             self._translated_text,
-            target,
+            location.width,
+            location.height,
             dpi=self._cfg.render_dpi,
             style=self._cfg.patch_mode,
-            base_path=base,
+        )
+        png_path = store.image_path(note_id)
+        image.save(png_path)
+
+        note = Note(
+            note_id=note_id,
+            page=location.page_index,
+            rect=location.rect,
+            image=str(png_path),
+            text=self._translated_text,
+            style=self._cfg.patch_mode,
+            visible=True,
+        )
+        notes = store.add(path, note)
+        target = build_annotated_pdf(path, notes)
+
+        result = PatchResult(
+            output_path=target,
+            page_index=location.page_index,
+            rect=location.rect,
+            font_size_pt=font_size,
+            line_count=lines,
+            dpi=self._cfg.render_dpi,
         )
         log.info("PDF 回贴完成：%s", result.output_path)
         self.succeeded.emit(result)

@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 class Tray(QObject):
     translate_requested = Signal()
     settings_requested = Signal()
+    notes_requested = Signal()
     open_records_requested = Signal()
     quit_requested = Signal()
 
@@ -42,6 +43,10 @@ class Tray(QObject):
         self._act_hotkey = QAction("修改快捷键…", menu)
         self._act_hotkey.triggered.connect(self.settings_requested.emit)
         menu.addAction(self._act_hotkey)
+
+        act_notes = QAction("便签管理…", menu)
+        act_notes.triggered.connect(self.notes_requested.emit)
+        menu.addAction(act_notes)
 
         menu.addSeparator()
 

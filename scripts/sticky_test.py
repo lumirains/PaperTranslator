@@ -42,8 +42,17 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     failures: list[str] = []
 
-    # 每次自检都从原文件重新开始，避免多次运行叠加出误导性的结果
+    # 每次自检都从干净状态开始：清掉这份 PDF 的旧便签与旧产物
+    from app.notes import get_store
     from app.pdf_patch import default_output_path
+
+    store = get_store()
+    for old in store.load(PDF):
+        store.remove(PDF, old.note_id)
+        try:
+            Path(old.image).unlink(missing_ok=True)
+        except Exception:
+            pass
 
     stale = default_output_path(PDF)
     if stale.exists():

@@ -16,6 +16,8 @@ from .hotkey import HotkeyManager, normalize_hotkey
 from .logging_setup import install_excepthook
 from .ocr_engine import STATUS_ERROR, STATUS_LOADING, OcrEngine
 from .paths import CONFIG_PATH
+from .notes import get_store
+from .notes_dialog import NotesDialog
 from .pdf_locator import find_pdf, guess_pdf_name, locate_by_text
 from .pdf_worker import PdfPatchWorker
 from .popup import ResultPopup
@@ -69,6 +71,7 @@ class AppController(QObject):
     def _wire(self) -> None:
         self._tray.translate_requested.connect(self.request_translate)
         self._tray.settings_requested.connect(self.open_settings)
+        self._tray.notes_requested.connect(self.open_notes_manager)
         self._tray.quit_requested.connect(self.quit)
 
         self._hotkey.activated.connect(self.request_translate)
@@ -274,6 +277,27 @@ class AppController(QObject):
         )
         if dialog.exec() and dialog.result_path is not None:
             self._tray.notify("已贴便签", dialog.result_path.name)
+
+    def open_notes_manager(self) -> None:
+        pdf_path = self._current_pdf()
+        if pdf_path is None:
+            self._tray.notify("没有可管理的 PDF", "先翻译一次，或在设置里配置论文目录")
+            return
+
+        notes = get_store().load(pdf_path)
+        if not notes:
+            self._tray.notify("暂无便签", f"{pdf_path.name} 上还没有便签")
+            return
+
+        dialog = NotesDialog(pdf_path)
+        if dialog.exec() and dialog.result_path is not None:
+            self._tray.notify("便签已更新", dialog.result_path.name)
+
+    def _current_pdf(self) -> Path | None:
+        for candidate in (self._last_pdf_path, self._cfg.pdf.last_path):
+            if candidate and Path(candidate).exists():
+                return Path(candidate)
+        return None
 
     def _resolve_pdf_path(self) -> Path | None:
         """按「窗口标题 -> 上次用过 -> 手动选择」的顺序找 PDF，尽量不打断用户。"""

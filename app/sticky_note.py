@@ -25,8 +25,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .pdf_locator import PdfLocation, page_count
-from .pdf_patch import NOTE_STYLES, default_output_path, patch_pdf, render_page
+from .notes import Note, get_store, new_note_id
+from .pdf_locator import page_count
+from .pdf_patch import (
+    NOTE_STYLES,
+    build_annotated_pdf,
+    render_page,
+    render_translation_image,
+)
 from .ui_theme import apply_shadow
 
 log = logging.getLogger(__name__)
@@ -429,9 +435,10 @@ class StickyNoteDialog(QDialog):
         self._size_label.setObjectName("Meta")
         footer.addWidget(self._size_label)
 
-        self._fresh_check = QCheckBox("从空白重来", card)
-        self._fresh_check.setToolTip("勾选则不叠加到已有的 _zh.pdf，直接从原始 PDF 重新生成")
-        self._fresh_check.setVisible(default_output_path(self._pdf_path).exists())
+        self._fresh_check = QCheckBox("清空已有便签", card)
+        self._fresh_check.setToolTip("勾选后先删除这份 PDF 上已有的全部便签，再贴这一条")
+        existing = len(get_store().load(self._pdf_path))
+        self._fresh_check.setVisible(existing > 0)
         footer.addWidget(self._fresh_check)
 
         footer.addStretch(1)
@@ -531,24 +538,43 @@ class StickyNoteDialog(QDialog):
 
         style = str(self._style_box.currentData() or "note")
         page_index = self._page_spin.value() - 1
-        location = PdfLocation(
-            path=str(self._pdf_path),
-            page_index=page_index,
-            rect=(rect.x(), rect.y(), rect.x() + rect.width(), rect.y() + rect.height()),
-            page_size=self._page_size,
-            confidence=1.0,
-            method="manual",
+        rect_tuple = (
+            rect.x(),
+            rect.y(),
+            rect.x() + rect.width(),
+            rect.y() + rect.height(),
         )
 
-        target = default_output_path(self._pdf_path)
-        if self._fresh_check.isChecked() or not target.exists():
-            base = None
-        else:
-            base = target
-
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        font_size = 0.0
         try:
-            result = patch_pdf(location, self._text, target, style=style, base_path=base)
+            store = get_store()
+            note_id = new_note_id()
+            image, font_size, _lines = render_translation_image(
+                self._text,
+                rect.width(),
+                rect.height(),
+                dpi=300,
+                style=style,
+            )
+            png_path = store.image_path(note_id)
+            image.save(png_path)
+
+            if self._fresh_check.isChecked():
+                for old in store.load(self._pdf_path):
+                    store.remove(self._pdf_path, old.note_id)
+
+            note = Note(
+                note_id=note_id,
+                page=page_index,
+                rect=rect_tuple,
+                image=str(png_path),
+                text=self._text,
+                style=style,
+                visible=True,
+            )
+            notes = store.add(self._pdf_path, note)
+            target = build_annotated_pdf(self._pdf_path, notes)
         except Exception as exc:
             log.exception("贴便签失败")
             self._show_error(f"写入失败：{exc}")
@@ -556,9 +582,9 @@ class StickyNoteDialog(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
 
-        self.result_path = result.output_path
-        self.result_font_pt = result.font_size_pt
-        log.info("便签已写入：%s 第 %d 页", result.output_path, page_index + 1)
+        self.result_path = target
+        self.result_font_pt = font_size
+        log.info("便签已写入：%s 第 %d 页", target, page_index + 1)
         self.accept()
 
     def _show_error(self, message: str) -> None:
