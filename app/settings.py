@@ -8,6 +8,7 @@ import logging
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -163,6 +164,9 @@ class SettingsDialog(QDialog):
         self._patch_style.addItem("覆盖原文（纯白底）", "cover")
         layout.addWidget(self._patch_style)
 
+        self._auto_patch = QCheckBox("翻译后自动贴回 PDF（免去手动点贴）", card)
+        layout.addWidget(self._auto_patch)
+
         # 错误提示
         self._error = QLabel("", card)
         self._error.setObjectName("Error")
@@ -210,6 +214,7 @@ class SettingsDialog(QDialog):
         self._pdf_dirs.setText(";".join(self._cfg.pdf.dirs))
         style_index = self._patch_style.findData(self._cfg.pdf.patch_mode)
         self._patch_style.setCurrentIndex(max(0, style_index))
+        self._auto_patch.setChecked(bool(self._cfg.pdf.auto_patch))
         self._apply_preset_hint(llm.provider)
         self._apply_enabled_state(llm.provider)
 
@@ -251,6 +256,7 @@ class SettingsDialog(QDialog):
             part.strip() for part in self._pdf_dirs.text().split(";") if part.strip()
         ]
         cfg.pdf.patch_mode = str(self._patch_style.currentData() or "note")
+        cfg.pdf.auto_patch = self._auto_patch.isChecked()
 
         hotkey_text = self._hotkey.text().strip()
         try:

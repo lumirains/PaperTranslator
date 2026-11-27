@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import mss
 import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPen, QScreen
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter, QPen, QScreen
 from PySide6.QtWidgets import QApplication, QWidget
 
 log = logging.getLogger(__name__)
@@ -188,15 +188,20 @@ class _OverlayWindow(QWidget):
         self.setMouseTracking(False)
         self.setGeometry(screen.geometry())
 
+        # 用 tobytes() 而不是 memoryview：PySide6 对 memoryview 的构造不可靠，
+        # 一旦 QImage 为空，drawImage 会静默失败，遮罩就只剩窗口默认的白底。
+        data = frozen.tobytes()
         image = QImage(
-            frozen.data,
+            data,
             frozen.shape[1],
             frozen.shape[0],
-            int(frozen.strides[0]),
+            frozen.shape[1] * 3,
             QImage.Format.Format_RGB888,
         )
-        # 必须 copy：numpy 缓冲区生命周期不归 Qt 管
+        # 必须 copy：Python bytes 的生命周期不归 Qt 管
         self._qimage = image.copy()
+        if self._qimage.isNull():
+            log.error("冻结画面转换失败，遮罩将退化为纯色")
 
     # ---------------------------------------------------------- 绘制
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -204,6 +209,12 @@ class _OverlayWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         target = self.rect()
+        if self._qimage.isNull():
+            # 图像异常时至少给一个可见的暗色遮罩，不要变成刺眼的白屏
+            painter.fillRect(target, QColor(0, 0, 0, 200))
+            painter.end()
+            return
+
         painter.drawImage(target, self._qimage)
         painter.fillRect(target, QColor(0, 0, 0, 173))
 

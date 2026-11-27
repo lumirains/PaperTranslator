@@ -11,7 +11,7 @@ from typing import Any
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog
 
-from .config import AppConfig, load_config, resolve_api_key
+from .config import AppConfig, load_config, resolve_api_key, save_config
 from .hotkey import HotkeyManager, normalize_hotkey
 from .logging_setup import install_excepthook
 from .ocr_engine import STATUS_ERROR, STATUS_LOADING, OcrEngine
@@ -276,25 +276,45 @@ class AppController(QObject):
             self._tray.notify("已贴便签", dialog.result_path.name)
 
     def _resolve_pdf_path(self) -> Path | None:
+        """按「窗口标题 -> 上次用过 -> 手动选择」的顺序找 PDF，尽量不打断用户。"""
         name = guess_pdf_name(self._source_window)
         if name:
             found = find_pdf(name, self._cfg.pdf.dirs)
             if found is not None:
+                self._remember_pdf(found)
                 return found
-        if self._last_pdf_path and Path(self._last_pdf_path).exists():
-            return Path(self._last_pdf_path)
 
-        path, _ = QFileDialog.getOpenFileName(
+        for candidate in (self._last_pdf_path, self._cfg.pdf.last_path):
+            if candidate and Path(candidate).exists():
+                path = Path(candidate)
+                self._remember_pdf(path)
+                return path
+
+        selected, _ = QFileDialog.getOpenFileName(
             None, "选择这次截图对应的 PDF", str(Path.home()), "PDF 文件 (*.pdf)"
         )
-        if not path:
+        if not selected:
             return None
-        self._cfg.pdf.dirs = list({*self._cfg.pdf.dirs, str(Path(path).parent)})
-        return Path(path)
+
+        resolved = Path(selected)
+        self._remember_pdf(resolved)
+        if str(resolved.parent) not in self._cfg.pdf.dirs:
+            self._cfg.pdf.dirs.append(str(resolved.parent))
+        return resolved
+
+    def _remember_pdf(self, path: Path) -> None:
+        self._last_pdf_path = str(path)
+        if self._cfg.pdf.last_path == str(path):
+            return
+        self._cfg.pdf.last_path = str(path)
+        try:
+            save_config(self._cfg)
+        except Exception:
+            log.warning("记录 PDF 路径失败", exc_info=True)
 
     def _maybe_patch_pdf(self) -> None:
-        """只有配置了论文目录才会尝试，避免无意义的扫描。"""
-        if not self._cfg.pdf.dirs:
+        """只有开启自动贴回且配置了论文目录才会尝试，避免无意义的扫描。"""
+        if not self._cfg.pdf.auto_patch or not self._cfg.pdf.dirs:
             return
         if self._last_image is None or not self._source_text or not self._translated_text:
             return
@@ -337,9 +357,8 @@ class AppController(QObject):
             log.exception("写入回贴记录失败")
 
     def _on_patch_failed(self, message: str) -> None:
+        # 自动回贴是后台行为，失败只记日志，不打断用户；手动便签对话框里有明确提示
         log.warning("PDF 回贴失败：%s", message)
-        # 只会在「找到了 PDF 但页面里对不上」时触发，值得提示一次
-        self._tray.notify("未能贴回 PDF", f"{message}，可放大页面后重新框选")
 
     def _on_patch_skipped(self, message: str) -> None:
         log.info("跳过 PDF 回贴：%s", message)

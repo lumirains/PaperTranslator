@@ -71,7 +71,7 @@ def main() -> int:
     dialog.show()
     app.processEvents()
 
-    print(f"[3/4] 便签初始矩形")
+    print("[3/4] 便签初始矩形")
     rect = dialog._canvas.note_rect()
     print(f"  {rect.left():.1f}, {rect.bottom():.1f}, {rect.width():.1f} x {rect.height():.1f}")
     if rect.width() < 40 or rect.height() < 30:

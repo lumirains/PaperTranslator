@@ -34,9 +34,9 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "gemini": {
         "label": "Google Gemini（OpenAI 兼容端点）",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash",
         "env_key": "GEMINI_API_KEY",
-        "hint": "国内需代理；Key 在 Google AI Studio 获取",
+        "hint": "国内需代理；旧模型名如 gemini-2.5-flash 可能已下线，可用 gemini-3.5-flash-lite 更省额度",
     },
     "deepseek": {
         "label": "DeepSeek",
@@ -103,6 +103,7 @@ class PdfConfig:
     patch_mode: str = "note"  # note / mini / cover
     auto_patch: bool = False
     render_dpi: int = 300
+    last_path: str = ""  # 上次用过的 PDF，避免每次弹文件选择
 
 
 @dataclass

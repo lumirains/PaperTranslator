@@ -25,7 +25,7 @@ except Exception:
 import pypdfium2 as pdfium  # noqa: E402
 
 from app.pdf_locator import locate_by_text  # noqa: E402
-from app.pdf_patch import default_output_path, patch_pdf, render_page  # noqa: E402
+from app.pdf_patch import patch_pdf, render_page  # noqa: E402
 
 PDF = ROOT / "Learning Transferable Visual Models From Natural Language Supervision.pdf"
 OUT_DIR = ROOT / "sample_output"

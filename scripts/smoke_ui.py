@@ -14,11 +14,14 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import numpy as np  # noqa: E402
 from PySide6.QtCore import QTimer  # noqa: E402
+from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app.config import AppConfig  # noqa: E402
 from app.popup import ResultPopup  # noqa: E402
+from app.screenshot import MonitorInfo, SelectionController, _OverlayWindow  # noqa: E402
 from app.settings import SettingsDialog  # noqa: E402
 from app.ui_theme import BASE_QSS  # noqa: E402
 
@@ -44,6 +47,28 @@ def main() -> int:
     print(f"settings size = {dialog.width()}x{dialog.height()}")
     checks.append(("settings", dialog.width() > 0 and dialog.height() > 0))
     checks.append(("settings_fits_screen", dialog.height() <= 1040))
+
+    # 遮罩必须真的画出冻结画面，而不是窗口默认白底
+    screen = QGuiApplication.primaryScreen()
+    if screen is not None:
+        frozen = np.full((600, 800, 3), 40, dtype=np.uint8)
+        frozen[100:200, 100:300] = (200, 50, 50)
+        monitor = MonitorInfo(
+            device=screen.name(),
+            left=0,
+            top=0,
+            width=800,
+            height=600,
+        )
+        overlay = _OverlayWindow(SelectionController(), screen, monitor, frozen)
+        overlay.resize(400, 300)
+        grabbed = overlay.grab().toImage()
+        corner = grabbed.pixelColor(40, 40)
+        accent = grabbed.pixelColor(100, 75)  # 对应原图 (200,150) 的红色块
+        print(f"overlay corner={corner.name()} accent={accent.name()}")
+        checks.append(("overlay_not_white", corner.lightness() < 120))
+        checks.append(("overlay_has_content", accent.red() > accent.green() + 8))
+        overlay.deleteLater()
 
     def finish() -> None:
         app.quit()

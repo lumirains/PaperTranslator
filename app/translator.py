@@ -116,21 +116,25 @@ class OpenAICompatProvider:
         self._client = self._build_client(key)
 
     def _build_client(self, key: str):
-        import httpx
+        """不自己造 http client。
+
+        openai 3.x 内部用的是 httpx2，外部再 import httpx 会直接 ModuleNotFoundError；
+        代理通过环境变量交给 SDK 自带的连接池处理，兼容性最好。
+        """
+        import os
+
         from openai import OpenAI
 
-        client_kwargs: dict = {"timeout": self._timeout}
         if self._proxy:
-            client_kwargs["proxy"] = self._proxy
+            os.environ["HTTPS_PROXY"] = self._proxy
+            os.environ["HTTP_PROXY"] = self._proxy
             log.info("翻译请求走代理：%s", self._proxy)
-        http_client = httpx.Client(**client_kwargs)
 
         return OpenAI(
             api_key=key,
             base_url=self._base_url,
             timeout=self._timeout,
             max_retries=0,  # 重试由本类控制，便于插入取消检查
-            http_client=http_client,
         )
 
     # ---------------------------------------------------------- 调用
