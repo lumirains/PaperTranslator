@@ -43,3 +43,6 @@ desktop.ini
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# ---- 编辑器内部数据（本地保留，不进版本库）----
+.codebuddy/
