@@ -8,24 +8,29 @@ from PySide6.QtWidgets import QGraphicsDropShadowEffect, QWidget
 
 FONT_FAMILY = "Microsoft YaHei UI"
 
+# 配色取自浔汐设计稿「灯下 · By Lamplight」晨纸（亮色）组：暖米白纸 + 陶橙交互点
 COLORS = {
-    "bg": "#1B1D22",
-    "bg_alt": "#24272E",
-    "bg_hover": "#2E3340",
-    "bg_press": "#262A33",
-    "border": "#3A3F4A",
-    "text": "#E8EAF0",
-    "text_dim": "#9AA0AB",
-    "text_faint": "#6B7280",
-    "accent": "#5B8CFF",
-    "accent_hi": "#7BA3FF",
-    "success": "#3DDC97",
-    "danger": "#FF6B6B",
-    "warn": "#F2C14E",
+    "bg": "#F4EFE4",
+    "bg_alt": "#FFFDF7",
+    "bg_hover": "#EFE7D6",
+    "bg_press": "#E7DDC8",
+    "border": "#E8DFCC",
+    "border_strong": "#D6CBB4",
+    "text": "#38312A",
+    "text_dim": "#6F6656",
+    "text_faint": "#9A8F7B",
+    "accent": "#A9701F",
+    "accent_hi": "#C08A3A",
+    "accent_press": "#8A5A14",
+    "success": "#5E6B37",
+    "danger": "#A8503F",
+    "warn": "#8A6E22",
+    "warm": "#A85F3C",
+    "scroll": "#DCD2BE",
 }
 
-# 卡片背景 95% 不透明，保持玻璃质感又不影响阅读
-CARD_BG = "rgba(27, 29, 34, 242)"
+# 卡片背景 95% 不透明，保持纸感又不影响阅读
+CARD_BG = "rgba(255, 253, 247, 244)"
 
 BASE_QSS = f"""
 * {{
@@ -85,14 +90,14 @@ QPushButton#Ghost:pressed {{
     background: {COLORS["bg_press"]};
 }}
 QPushButton#Ghost:checked {{
-    background: rgba(91, 140, 255, 0.18);
-    color: {COLORS["accent_hi"]};
+    background: rgba(169, 112, 31, 0.12);
+    color: {COLORS["accent"]};
 }}
 QPushButton#Primary {{
     background: {COLORS["accent"]};
     border: none;
     border-radius: 8px;
-    color: #FFFFFF;
+    color: #FFFDF7;
     font-size: 13px;
     font-weight: 600;
     padding: 7px 18px;
@@ -101,7 +106,7 @@ QPushButton#Primary:hover {{
     background: {COLORS["accent_hi"]};
 }}
 QPushButton#Primary:pressed {{
-    background: #4A78E0;
+    background: {COLORS["accent_press"]};
 }}
 QPushButton#Primary:disabled {{
     background: {COLORS["border"]};
@@ -109,12 +114,13 @@ QPushButton#Primary:disabled {{
 }}
 QLineEdit, QPlainTextEdit, QComboBox {{
     background: {COLORS["bg_alt"]};
-    border: 1px solid {COLORS["border"]};
+    border: 1px solid {COLORS["border_strong"]};
     border-radius: 8px;
     color: {COLORS["text"]};
     font-size: 12px;
     padding: 6px 8px;
     selection-background-color: {COLORS["accent"]};
+    selection-color: #FFFDF7;
 }}
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{
     border: 1px solid {COLORS["accent"]};
@@ -139,12 +145,12 @@ QScrollBar:vertical {{
     margin: 2px 0;
 }}
 QScrollBar::handle:vertical {{
-    background: {COLORS["border"]};
+    background: {COLORS["scroll"]};
     border-radius: 4px;
     min-height: 24px;
 }}
 QScrollBar::handle:vertical:hover {{
-    background: #4A5060;
+    background: #C9BDA5;
 }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
     height: 0;
@@ -199,6 +205,103 @@ QMenu::separator {{
 }}
 """
 
+# 窗口级样式：主界面、阅读器工具栏、状态栏。与 BASE_QSS 一起加载。
+WINDOW_QSS = f"""
+QMainWindow, QDialog {{
+    background: {COLORS["bg"]};
+}}
+QWidget#Panel {{
+    background: {COLORS["bg"]};
+}}
+QLabel#H1 {{
+    color: {COLORS["text"]};
+    font-size: 17px;
+    font-weight: 600;
+}}
+QLabel#Empty {{
+    color: {COLORS["text_faint"]};
+    font-size: 12px;
+}}
+QListWidget#Papers {{
+    background: transparent;
+    border: none;
+    outline: none;
+}}
+QListWidget#Papers::item {{
+    background: transparent;
+    border: none;
+}}
+QListWidget#Papers::item:selected {{
+    background: transparent;
+}}
+QToolBar {{
+    background: {COLORS["bg_alt"]};
+    border: none;
+    border-bottom: 1px solid {COLORS["border"]};
+    spacing: 4px;
+    padding: 5px 10px;
+}}
+QToolBar QToolButton {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    color: {COLORS["text_dim"]};
+    font-size: 12px;
+    padding: 5px 9px;
+}}
+QToolBar QToolButton:hover {{
+    background: {COLORS["bg_hover"]};
+    color: {COLORS["text"]};
+}}
+QToolBar QToolButton:pressed {{
+    background: {COLORS["bg_press"]};
+}}
+QToolBar QToolButton:disabled {{
+    color: {COLORS["text_faint"]};
+}}
+QToolBar::separator {{
+    width: 1px;
+    background: {COLORS["border"]};
+    margin: 4px 6px;
+}}
+QLineEdit#PageInput {{
+    background: {COLORS["bg"]};
+    border: 1px solid {COLORS["border"]};
+    border-radius: 6px;
+    color: {COLORS["text"]};
+    font-size: 12px;
+    padding: 3px 6px;
+    selection-background-color: {COLORS["accent"]};
+}}
+QLineEdit#PageInput:focus {{
+    border: 1px solid {COLORS["accent"]};
+}}
+QComboBox#Zoom {{
+    background: {COLORS["bg"]};
+    border: 1px solid {COLORS["border"]};
+    border-radius: 6px;
+    color: {COLORS["text"]};
+    font-size: 12px;
+    padding: 3px 8px;
+}}
+QComboBox#Zoom QLineEdit {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: {COLORS["text"]};
+    font-size: 12px;
+}}
+QStatusBar {{
+    background: {COLORS["bg_alt"]};
+    border-top: 1px solid {COLORS["border"]};
+    color: {COLORS["text_dim"]};
+    font-size: 11px;
+}}
+QStatusBar::item {{
+    border: none;
+}}
+"""
+
 
 def apply_shadow(widget: QWidget, blur: int = 28, dy: int = 6, alpha: int = 150) -> None:
     """无边框窗口的柔和投影。注意父窗口需留出 margin，否则阴影会被裁掉。"""
@@ -220,14 +323,14 @@ def make_app_icon(size: int = 64) -> QIcon:
 
     rect = QRectF(3, 3, size - 6, size - 6)
     gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    gradient.setColorAt(0.0, QColor("#6F9BFF"))
-    gradient.setColorAt(1.0, QColor("#3D6BE0"))
+    gradient.setColorAt(0.0, QColor("#C08A3A"))
+    gradient.setColorAt(1.0, QColor("#8A5A14"))
 
     path = QPainterPath()
     path.addRoundedRect(rect, size * 0.28, size * 0.28)
     painter.fillPath(path, QBrush(gradient))
 
-    painter.setPen(QColor("#FFFFFF"))
+    painter.setPen(QColor("#FFFDF7"))
     font = QFont(FONT_FAMILY)
     font.setPixelSize(int(size * 0.54))
     font.setWeight(QFont.Weight.Bold)

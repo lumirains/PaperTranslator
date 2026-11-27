@@ -1,18 +1,20 @@
 # 文献翻译工具 - GPU 加速依赖（可选）
 #
-# 前置步骤（重要）：
-#   1. 先卸载 CPU 版，两者不能共存：
-#        pip uninstall -y onnxruntime onnxruntime-gpu
-#   2. 再安装：
+# 顺序很重要，CPU 版和 GPU 版不能共存：
+#   1. 先按 requirements.txt 装好其余依赖（含 CPU 版 onnxruntime）
+#   2. 卸载 CPU 版：
+#        pip uninstall -y onnxruntime
+#   3. 再安装本文件：
 #        pip install -r requirements-gpu.txt
 #
 # 说明：
-#   onnxruntime-gpu[cuda,cudnn] 会通过 pip 自带 CUDA 12.8 运行时与 cuDNN 9，
-#   不需要安装 CUDA Toolkit，也不冲突于系统里已有的 CUDA 11.8。
-#   只要求 NVIDIA 驱动 >= 527.41（RTX 3090 用 570+ 更稳）。
+#   onnxruntime-gpu[cuda,cudnn] 会通过 pip 自带 CUDA 13 运行时与 cuDNN 9，
+#   不需要安装 CUDA Toolkit。只要求 NVIDIA 驱动足够新（RTX 3090 + 617.42 已验证）。
 #
-#   装完后重新启动程序，托盘状态会自动从 "CPU" 变为 "GPU"，无需改代码。
-#   若初始化失败，程序会自动降级回 CPU 并在托盘提示原因。
+#   这些 nvidia-* wheel 的 DLL 不在 PATH 里，程序启动时会自动把
+#   site-packages/nvidia/*/bin 加入 DLL 搜索路径，无需手动配置环境变量。
+#
+#   装完重启程序，日志里的 OCR 状态会从「CPU 就绪（未检测到 CUDA）」
+#   变成「GPU 就绪」；CUDA 初始化失败会自动降级 CPU 并提示原因。
 
--r requirements.txt
 onnxruntime-gpu[cuda,cudnn]>=1.21

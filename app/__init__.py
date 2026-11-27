@@ -1,4 +1,4 @@
-"""文献翻译小工具。"""
+"""论文阅读与便签式翻译工具。"""
 
 __app_name__ = "PaperTranslator"
-__version__ = "0.1.0"
+__version__ = "0.2.0"

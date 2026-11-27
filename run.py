@@ -29,14 +29,22 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName(__app_name__)
-    app.setQuitOnLastWindowClosed(False)
+    app.setQuitOnLastWindowClosed(False)  # 关窗收进托盘
 
     from app.main import AppController
-    from app.ui_theme import BASE_QSS
+    from app.single_instance import SingleInstanceServer, notify_existing
+    from app.ui_theme import BASE_QSS, WINDOW_QSS, make_app_icon
 
-    app.setStyleSheet(BASE_QSS)
+    # 已经有实例在跑：把它的主界面叫出来，本次启动直接退出
+    if notify_existing():
+        return 0
+
+    app.setWindowIcon(make_app_icon())
+    app.setStyleSheet(BASE_QSS + WINDOW_QSS)
 
     controller = AppController(app)
+    server = SingleInstanceServer(app)
+    server.show_requested.connect(controller.show_home)
     controller.start()
     return app.exec()
 

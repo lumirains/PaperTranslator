@@ -1,0 +1,521 @@
+"""阅读视图：连续滚动、缩放、翻页、页面虚拟化。
+
+滚动/缩放的单位：场景坐标是 PDF 点，视图变换只决定屏幕大小。
+框选（P2）会在本类里加，坐标换算用 `mapToScene` + PageItem 的局部坐标。
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QTransform
+from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
+
+from ..ui_theme import COLORS
+from .note_item import NoteItem
+from .page_item import MAX_RENDER_SCALE, MIN_RENDER_SCALE, PageItem, PageRenderer
+from .selection import Selection, SelectionOverlay, clamp_point
+
+log = logging.getLogger(__name__)
+
+VIEW_BG = QColor(COLORS["bg"])
+
+
+class ReaderView(QGraphicsView):
+    zoom_changed = Signal(float)  # 1.0 = 100%
+    page_changed = Signal(int)  # 0 基
+    render_failed = Signal(str)
+    selection_finished = Signal(object)  # Selection
+
+    MIN_SCALE = 0.25
+    MAX_SCALE = 4.0
+    MARGIN = 24.0  # 页面四周留白（pt）
+    SCROLL_LERP = 0.35  # 滚轮缓动系数，1.0 为跟手无缓动
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self.setBackgroundBrush(VIEW_BG)
+        self.setFrameShape(QGraphicsView.Shape.NoFrame)
+        self.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.TextAntialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self._items: list[PageItem] = []
+        self._renderer: PageRenderer | None = None
+        self._page_index = -1
+        self._gap = 16.0
+        self._prefetch = 2
+        self._dpi_scale = 110.0 / 72.0
+        self._fit_mode = True
+        self._wheel_residual = 0.0
+        self._panning = False
+        self._pan_origin = QPoint()
+        self._scroll_target: float | None = None
+
+        self._selecting = False
+        self._sel_page: PageItem | None = None
+        self._sel_origin = QPointF()
+        self._sel_overlay: SelectionOverlay | None = None
+
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+        self._update_timer = QTimer(self)
+        self._update_timer.setSingleShot(True)
+        self._update_timer.timeout.connect(self._update_pages)
+        self.verticalScrollBar().valueChanged.connect(lambda _value: self._schedule_update(40))
+
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setInterval(16)
+        self._scroll_timer.timeout.connect(self._step_scroll)
+
+    # ---------------------------------------------------------- 文档
+    @property
+    def page_count(self) -> int:
+        return len(self._items)
+
+    @property
+    def is_fit_width(self) -> bool:
+        return self._fit_mode
+
+    def page_item(self, index: int) -> PageItem | None:
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def open_document(
+        self,
+        pdf_path: str | Path,
+        page_sizes: list[tuple[float, float]],
+        gap: float = 16.0,
+        prefetch: int = 2,
+        render_dpi: float = 110.0,
+    ) -> None:
+        self._clear_document()
+        if not page_sizes:
+            return
+
+        self._gap = max(0.0, float(gap))
+        self._prefetch = max(0, int(prefetch))
+        self._dpi_scale = max(0.5, min(MAX_RENDER_SCALE, float(render_dpi) / 72.0))
+        self._renderer = PageRenderer(pdf_path, self)
+        self._renderer.rendered.connect(self._on_rendered)
+        self._renderer.failed.connect(self._on_render_failed)
+
+        max_width = max(width for width, _height in page_sizes)
+        scene_width = max_width + 2 * self.MARGIN
+        y = self.MARGIN
+        for index, (width, height) in enumerate(page_sizes):
+            item = PageItem(index, width, height)
+            item.setPos((scene_width - width) / 2.0, y)
+            self._scene.addItem(item)
+            self._items.append(item)
+            y += height + self._gap
+
+        total_height = y - self._gap + self.MARGIN
+        self._scene.setSceneRect(0.0, 0.0, scene_width, total_height)
+
+        self.resetTransform()
+        self._fit_mode = True
+        self._page_index = -1
+        self._schedule_update(0)
+
+    def set_render_dpi(self, dpi: float) -> None:
+        self._dpi_scale = max(0.5, min(MAX_RENDER_SCALE, float(dpi) / 72.0))
+        self._schedule_update(0)
+
+    def close_document(self) -> None:
+        """关闭文档时停掉渲染队列，避免窗口销毁后后台线程还在跑。"""
+        self._clear_document()
+
+    def _clear_document(self) -> None:
+        self._update_timer.stop()
+        self._stop_scroll()
+        self._selecting = False
+        self._sel_page = None
+        self._sel_overlay = None
+        if self._renderer is not None:
+            self._renderer.shutdown()
+            self._renderer.deleteLater()
+            self._renderer = None
+        self._items.clear()
+        self._scene.clear()
+        self._page_index = -1
+
+    # ---------------------------------------------------------- 缩放
+    def scale_factor(self) -> float:
+        return abs(self.transform().m11())
+
+    def set_zoom(self, scale: float, anchor: QPoint | None = None) -> None:
+        self._fit_mode = False
+        self._apply_scale(scale, anchor)
+
+    def zoom_in(self) -> None:
+        self.set_zoom(self.scale_factor() * 1.2)
+
+    def zoom_out(self) -> None:
+        self.set_zoom(self.scale_factor() / 1.2)
+
+    def zoom_at(self, view_pos: QPoint, factor: float) -> None:
+        self.set_zoom(self.scale_factor() * factor, view_pos)
+
+    def fit_width(self) -> None:
+        self._fit_mode = True
+        self._apply_fit_width()
+
+    def _apply_fit_width(self) -> None:
+        if not self._items:
+            return
+        # 预留竖向滚动条宽度：否则「适合宽度」后内容刚好超宽，会多出一条横向滚动条
+        available = max(80.0, float(self.width()) - self.verticalScrollBar().sizeHint().width() - 6.0)
+        scene_width = max(1.0, self._scene.sceneRect().width())
+        self._apply_scale(available / scene_width)
+
+    def _apply_scale(self, scale: float, anchor: QPoint | None = None) -> None:
+        if not self._items:
+            return
+        scale = max(self.MIN_SCALE, min(self.MAX_SCALE, scale))
+
+        if anchor is None:
+            # 程序化缩放（适合宽度、工具栏、快捷键）：保持阅读位置，不做锚点平移，
+            # 否则在滚动边界上会被夹住，内容整体往下错位。
+            fraction = self.scroll_fraction()
+            self.setTransform(QTransform.fromScale(scale, scale))
+            self.set_scroll_fraction(fraction)
+        else:
+            # 以鼠标为中心：把锚点下的场景坐标换算回来
+            before = self.mapToScene(anchor)
+            self.setTransform(QTransform.fromScale(scale, scale))
+            after = self.mapToScene(anchor)
+            delta = after - before
+            self.translate(delta.x(), delta.y())
+
+        self.zoom_changed.emit(scale)
+        self._schedule_update(120)
+
+    # ---------------------------------------------------------- 滚动
+    def scroll_fraction(self) -> float:
+        bar = self.verticalScrollBar()
+        if bar.maximum() <= 0:
+            return 0.0
+        return max(0.0, min(1.0, bar.value() / bar.maximum()))
+
+    def set_scroll_fraction(self, fraction: float) -> None:
+        self._stop_scroll()
+        bar = self.verticalScrollBar()
+        if bar.maximum() <= 0:
+            return
+        value = int(round(bar.maximum() * max(0.0, min(1.0, fraction))))
+        bar.setValue(value)
+
+    def _scroll_by(self, pixels: float) -> None:
+        """滚轮位移先记入目标值，再由定时器缓动逼近，避免一格一跳的生硬感。"""
+        bar = self.verticalScrollBar()
+        base = self._scroll_target if self._scroll_target is not None else float(bar.value())
+        target = base + pixels
+        self._scroll_target = max(float(bar.minimum()), min(float(bar.maximum()), target))
+        if not self._scroll_timer.isActive():
+            self._scroll_timer.start()
+
+    def _step_scroll(self) -> None:
+        bar = self.verticalScrollBar()
+        if self._scroll_target is None:
+            self._scroll_timer.stop()
+            return
+
+        target = max(float(bar.minimum()), min(float(bar.maximum()), self._scroll_target))
+        self._scroll_target = target
+        value = float(bar.value())
+        diff = target - value
+
+        if abs(diff) <= 0.8:
+            bar.setValue(int(round(target)))
+            self._scroll_target = None
+            self._scroll_timer.stop()
+            return
+
+        step = diff * self.SCROLL_LERP
+        if abs(step) < 1.0:
+            step = 1.0 if diff > 0 else -1.0
+        bar.setValue(int(round(value + step)))
+
+    def _stop_scroll(self) -> None:
+        self._scroll_target = None
+        self._scroll_timer.stop()
+
+    # ---------------------------------------------------------- 页码
+    def current_page(self) -> int:
+        if not self._items:
+            return 0
+        viewport = self.mapToScene(self.viewport().rect()).boundingRect()
+        center_y = viewport.center().y()
+        for index, item in enumerate(self._items):
+            top = item.pos().y()
+            if top <= center_y <= top + item.page_height:
+                return index
+        # 落在页间空隙或视口比页面还高时，取最近的一页
+        best_index = 0
+        best_distance = float("inf")
+        for index, item in enumerate(self._items):
+            middle = item.pos().y() + item.page_height / 2.0
+            distance = abs(middle - center_y)
+            if distance < best_distance:
+                best_distance = distance
+                best_index = index
+        return best_index
+
+    def go_to_page(self, index: int) -> None:
+        if not 0 <= index < len(self._items):
+            return
+        self._stop_scroll()
+        item = self._items[index]
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        target = QPointF(
+            item.pos().x() + item.page_width / 2.0,
+            item.pos().y() - 6.0 + visible.height() / 2.0,
+        )
+        self.centerOn(target)
+        self._schedule_update(0)
+
+    def page_top(self, index: int) -> float:
+        if 0 <= index < len(self._items):
+            return self._items[index].pos().y()
+        return 0.0
+
+    # ---------------------------------------------------------- 虚拟化
+    def _render_scale_target(self) -> float:
+        """目标渲染倍率。
+
+        - 放大时按屏幕实际像素 1:1 渲染（300% 就是 3 倍，400% 就是 4 倍），
+          不再用固定 3.0 上限把位图拉糊；
+        - 只有在缩小显示时才超采样（render_dpi），让缩略小字更锐利。
+        """
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        target = self.scale_factor() * dpr
+        if target < 1.0:
+            target *= self._dpi_scale
+        return max(MIN_RENDER_SCALE, min(MAX_RENDER_SCALE, target))
+
+    def _schedule_update(self, delay_ms: int = 40) -> None:
+        self._update_timer.start(max(0, int(delay_ms)))
+
+    def _update_pages(self) -> None:
+        if not self._items or self._renderer is None:
+            return
+
+        viewport = self.mapToScene(self.viewport().rect()).boundingRect()
+        scale = self._render_scale_target()
+        # 高倍率下一页位图很占内存，只留可见页，不预取邻页
+        prefetch = 0 if scale >= 2.5 else self._prefetch
+
+        first = last = -1
+        for index, item in enumerate(self._items):
+            rect = item.sceneBoundingRect()
+            if rect.bottom() >= viewport.top() and rect.top() <= viewport.bottom():
+                if first < 0:
+                    first = index
+                last = index
+
+        if first < 0:
+            first = last = self.current_page()
+
+        low = max(0, first - prefetch)
+        high = min(len(self._items) - 1, last + prefetch)
+
+        for index, item in enumerate(self._items):
+            if low <= index <= high:
+                if item.needs_render(scale):
+                    request_id = self._renderer.request(index, scale)
+                    item.begin_render(request_id, scale)
+            else:
+                item.release()
+
+        current = self.current_page()
+        if current != self._page_index:
+            self._page_index = current
+            self.page_changed.emit(current)
+
+    def _on_rendered(self, request_id: int, page_index: int, image: object, scale: float) -> None:
+        if 0 <= page_index < len(self._items):
+            self._items[page_index].accept_image(request_id, image, scale)
+
+    def _on_render_failed(self, page_index: int, message: str) -> None:
+        if 0 <= page_index < len(self._items):
+            self._items[page_index].set_message("渲染失败")
+        self.render_failed.emit(f"第 {page_index + 1} 页渲染失败：{message}")
+
+    # ---------------------------------------------------------- 框选
+    def _page_at(self, scene_pos: QPointF) -> PageItem | None:
+        for item in self._items:
+            if item.sceneBoundingRect().contains(scene_pos):
+                return item
+        return None
+
+    @staticmethod
+    def _is_note(item) -> bool:
+        node = item
+        while node is not None:
+            if isinstance(node, NoteItem):
+                return True
+            node = node.parentItem()
+        return False
+
+    def _start_selection(self, page: PageItem, scene_pos: QPointF) -> None:
+        self._stop_scroll()
+        self._scene.clearSelection()  # 点页面空白处取消便签选中
+        self._selecting = True
+        self._sel_page = page
+        self._sel_origin = clamp_point(page.sceneBoundingRect(), scene_pos)
+
+        if self._sel_overlay is not None and self._sel_overlay.parentItem() is not page:
+            self._sel_overlay.setParentItem(None)
+            if self._sel_overlay.scene() is not None:
+                self.scene().removeItem(self._sel_overlay)
+            self._sel_overlay = None
+        if self._sel_overlay is None:
+            self._sel_overlay = SelectionOverlay(page)
+        self._sel_overlay.clear()
+
+    def _update_selection(self, scene_pos: QPointF) -> None:
+        page = self._sel_page
+        overlay = self._sel_overlay
+        if page is None or overlay is None:
+            return
+        end = clamp_point(page.sceneBoundingRect(), scene_pos)
+        rect = QRectF(self._sel_origin, end).normalized()
+        local = QRectF(
+            rect.x() - page.pos().x(),
+            rect.y() - page.pos().y(),
+            rect.width(),
+            rect.height(),
+        )
+        overlay.set_rect(local)
+
+    def _finish_selection(self) -> None:
+        page = self._sel_page
+        overlay = self._sel_overlay
+        self._selecting = False
+        self._sel_page = None
+        if page is None or overlay is None:
+            return
+
+        local = overlay.rect()
+        scale = max(0.0001, self.scale_factor())
+        if local.width() * scale < 12.0 or local.height() * scale < 12.0:
+            overlay.clear()
+            return
+
+        selection = Selection(
+            page_index=page.page_index,
+            rect_local=QRectF(local),
+            rect_pdf=page.to_pdf_rect(local),
+        )
+        self.selection_finished.emit(selection)
+
+    def clear_selection(self) -> None:
+        if self._sel_overlay is not None:
+            self._sel_overlay.clear()
+
+    def cancel_selection(self) -> None:
+        self._selecting = False
+        self._sel_page = None
+        self.clear_selection()
+
+    # ---------------------------------------------------------- 事件
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta == 0:
+                delta = event.pixelDelta().y() * 4
+            if delta:
+                self.zoom_at(event.position().toPoint(), 1.0016**delta)
+            event.accept()
+            return
+
+        dy = float(event.pixelDelta().y())
+        if dy == 0.0:
+            dy = event.angleDelta().y() / 120.0 * 96.0
+        if dy:
+            self._scroll_by(-dy)
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._stop_scroll()
+            self._panning = True
+            self._pan_origin = event.position().toPoint()
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton:
+            view_pos = event.position().toPoint()
+            if not self._is_note(self.itemAt(view_pos)):
+                scene_pos = self.mapToScene(view_pos)
+                page = self._page_at(scene_pos)
+                if page is not None:
+                    self._start_selection(page, scene_pos)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._selecting:
+            self._update_selection(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
+        if self._panning:
+            current = event.position().toPoint()
+            delta = current - self._pan_origin
+            self._pan_origin = current
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.value() - delta.y())
+            hbar = self.horizontalScrollBar()
+            hbar.setValue(hbar.value() - delta.x())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._selecting:
+            self._update_selection(self.mapToScene(event.position().toPoint()))
+            self._finish_selection()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.MiddleButton and self._panning:
+            self._panning = False
+            self.viewport().unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape and self._selecting:
+            self.cancel_selection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self._fit_mode:
+            self._apply_fit_width()
+        else:
+            self._schedule_update(0)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._schedule_update(0)

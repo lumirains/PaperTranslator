@@ -2,7 +2,7 @@
 
 设计原则：
 - 所有字段带默认值，缺字段不会导致启动失败；
-- 只认识 dataclass 里声明的字段，未知字段忽略，避免手改配置后崩溃；
+- 只认识 dataclass 里声明的字段，未知字段忽略（v0.1 的 hotkey / pdf 段自然失效）；
 - API Key 支持回退到环境变量；
 - 代理支持 配置 -> 环境变量 -> Windows 系统代理 三级回退。
 """
@@ -22,21 +22,35 @@ from .paths import APP_DIR, CONFIG_PATH
 
 log = logging.getLogger(__name__)
 
-DEFAULT_SYSTEM_PROMPT = (
-    "你是一个学术论文翻译助手。用户会输入一段通过 OCR 识别的英文论文片段"
-    "（可能包含断行错误、单词粘连或轻微识别错字）。请你先在内部自动修复断行与拼写粘连，"
-    "再结合学术语境给出通顺、准确的中文意译，保留关键英文专业术语或缩写"
-    "（必要时在括号内附注英文原词）。直接输出译文，不要输出多余的寒暄或解释。"
+# 翻译提示词骨架。摘要段在每次请求时按需插入（见 docs/reader-spec.md §8.3）。
+PROMPT_INTRO = "你是一个学术论文翻译助手。"
+PROMPT_TASK = (
+    "用户会输入一段通过 OCR 识别的英文论文片段（可能包含断行错误、单词粘连或识别错字）。\n"
+    "请先修复断行与拼写粘连，再结合摘要中的研究背景给出通顺、准确的中文意译，\n"
+    "保留关键英文术语或缩写（必要时括号附注英文原词）。直接输出译文，不要寒暄。"
 )
+
+
+def build_system_prompt(abstract: str = "") -> str:
+    """摘要为空时省略摘要段，其余结构固定。"""
+    parts = [PROMPT_INTRO]
+    text = (abstract or "").strip()
+    if text:
+        parts.append(f"【论文摘要】\n{text}")
+    parts.append(PROMPT_TASK)
+    return "\n\n".join(parts)
+
+
+DEFAULT_SYSTEM_PROMPT = build_system_prompt()
 
 # provider 预设：用户只需选一个，base_url 与 model 自动填充，仍可手改
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "gemini": {
         "label": "Google Gemini（OpenAI 兼容端点）",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-3.5-flash",
+        "model": "gemini-3.5-flash-lite",
         "env_key": "GEMINI_API_KEY",
-        "hint": "国内需代理；旧模型名如 gemini-2.5-flash 可能已下线，可用 gemini-3.5-flash-lite 更省额度",
+        "hint": "国内需代理；gemini-2.5-flash 对该端点已 404，用 3.5-flash-lite 更省额度",
     },
     "deepseek": {
         "label": "DeepSeek",
@@ -75,10 +89,10 @@ class LLMConfig:
     base_url: str = ""
     api_key: str = ""
     model: str = ""
-    system_prompt: str = DEFAULT_SYSTEM_PROMPT
     temperature: float = 0.2
     timeout: float = 90.0
     max_retries: int = 2
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
     stream_internal: bool = False
 
     def resolved(self) -> "LLMConfig":
@@ -93,37 +107,52 @@ class LLMConfig:
 
 
 @dataclass
+class LibraryConfig:
+    """论文库：扫描目录 + 最近打开。"""
+
+    dirs: list[str] = field(default_factory=list)
+    recent: list[str] = field(default_factory=list)
+
+    def remember(self, path: str | Path, limit: int = 30) -> None:
+        target = str(path)
+        others = [p for p in self.recent if p.lower() != target.lower()]
+        self.recent = [target, *others][:limit]
+
+
+@dataclass
+class ReaderConfig:
+    default_zoom: str = "fit_width"  # fit_width 或 "100%" 这类百分比
+    page_gap: int = 16
+    render_dpi: int = 110
+    prefetch_pages: int = 2
+
+
+@dataclass
 class OCRConfig:
     gpu: str = "auto"  # auto / on / off
 
 
 @dataclass
-class PdfConfig:
-    dirs: list[str] = field(default_factory=list)
-    patch_mode: str = "note"  # note / mini / cover
-    auto_patch: bool = False
-    render_dpi: int = 300
-    last_path: str = ""  # 上次用过的 PDF，避免每次弹文件选择
-
-
-@dataclass
 class UIConfig:
-    popup_width: int = 460
-    popup_max_height: int = 620
+    note_font_size: float = 9.0  # 页面 pt
+    note_line_height: float = 1.8
+    note_rule_gap: float = 3.0  # 行线离文字底部的距离
+    note_rule_color: str = "#DCDCDC"
 
 
 @dataclass
 class AppConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
+    library: LibraryConfig = field(default_factory=LibraryConfig)
+    reader: ReaderConfig = field(default_factory=ReaderConfig)
     ocr: OCRConfig = field(default_factory=OCRConfig)
-    pdf: PdfConfig = field(default_factory=PdfConfig)
     ui: UIConfig = field(default_factory=UIConfig)
-    hotkey: str = "alt+q"
     proxy: str = ""
     log_level: str = "INFO"
 
 
 # ---------------------------------------------------------------- 读写
+
 
 def _filter_fields(cls: type, raw: object) -> dict:
     if not isinstance(raw, dict):
@@ -132,20 +161,68 @@ def _filter_fields(cls: type, raw: object) -> dict:
     return {k: v for k, v in raw.items() if k in names}
 
 
+def _str_list(value: object, limit: int | None = None) -> list[str]:
+    if isinstance(value, str):
+        value = [part for part in value.split(";")]
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out[:limit] if limit else out
+
+
 def parse_config(raw: dict | None) -> AppConfig:
     raw = raw or {}
     cfg = AppConfig(
         llm=LLMConfig(**_filter_fields(LLMConfig, raw.get("llm"))),
+        library=LibraryConfig(**_filter_fields(LibraryConfig, raw.get("library"))),
+        reader=ReaderConfig(**_filter_fields(ReaderConfig, raw.get("reader"))),
         ocr=OCRConfig(**_filter_fields(OCRConfig, raw.get("ocr"))),
-        pdf=PdfConfig(**_filter_fields(PdfConfig, raw.get("pdf"))),
         ui=UIConfig(**_filter_fields(UIConfig, raw.get("ui"))),
     )
-    for name in ("hotkey", "proxy", "log_level"):
+    for name in ("proxy", "log_level"):
         if isinstance(raw.get(name), str):
             setattr(cfg, name, raw[name])
-    # 目录统一成字符串列表
-    cfg.pdf.dirs = [str(d) for d in cfg.pdf.dirs if str(d).strip()]
+
+    cfg.library.dirs = _str_list(cfg.library.dirs)
+    cfg.library.recent = _str_list(cfg.library.recent, 30)
+    cfg.reader.page_gap = max(0, min(80, _as_int(cfg.reader.page_gap, 16)))
+    cfg.reader.render_dpi = max(72, min(300, _as_int(cfg.reader.render_dpi, 110)))
+    cfg.reader.prefetch_pages = max(0, min(5, _as_int(cfg.reader.prefetch_pages, 2)))
+    cfg.ui.note_font_size = max(6.0, min(24.0, _as_float(cfg.ui.note_font_size, 9.0)))
+    cfg.ui.note_line_height = max(1.0, min(3.0, _as_float(cfg.ui.note_line_height, 1.8)))
+    cfg.ui.note_rule_gap = max(1.0, min(16.0, _as_float(cfg.ui.note_rule_gap, 3.0)))
+
+    # 旧配置升级：save_config 会把当时的默认值写死进文件，这里按旧默认值做一次性迁移
+    ui_raw = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
+    if "note_rule_gap" not in ui_raw:
+        if abs(cfg.ui.note_font_size - 11.0) < 1e-6:
+            cfg.ui.note_font_size = 9.0
+        if abs(cfg.ui.note_line_height - 1.6) < 1e-6:
+            cfg.ui.note_line_height = 1.8
+    elif (
+        abs(cfg.ui.note_font_size - 10.0) < 1e-6
+        and abs(cfg.ui.note_line_height - 1.8) < 1e-6
+    ):
+        cfg.ui.note_font_size = 9.0
     return cfg
+
+
+def _as_int(value: object, fallback: int) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _as_float(value: object, fallback: float) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return fallback
 
 
 def load_config(path: Path | None = None) -> AppConfig:
@@ -174,6 +251,7 @@ def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
 
 
 # ---------------------------------------------------------------- 运行时解析
+
 
 def resolve_api_key(llm: LLMConfig) -> tuple[str, str]:
     """返回 (key, 来源)。来源用于提示用户 key 是从哪儿来的。"""

@@ -1,20 +1,32 @@
 # PaperTranslator
 
-常驻托盘的轻量文献翻译工具。按下快捷键框选屏幕上的论文片段，本地 OCR 识别，调用任意兼容 OpenAI 协议的大模型翻译，译文在鼠标旁弹出。
+个人自用的 Windows 桌面论文阅读器：内置 PDF 阅读，框选一段英文，OCR 识别后翻译成中文便签，便签出现在原文位置、随时能拖走。
 
-不做阅读器，不做批注，不抢你的工作流——按一下，看完，关掉。
+工作流：**主界面选论文 → 阅读器打开 → 框选一段 → 便签出现在原文旁边 → 可拖走**。
 
-## 特性
+> 正在按 [`docs/reader-spec.md`](docs/reader-spec.md) 重写。
+> 当前进度：**P0 骨架 + P1 阅读器 + P2 框选翻译 + P3 便签交互 + P4 打磨**已完成。
+> 剩下的是规格里的「未定项」（对照原文、导出注释、荧光笔、多标签、全文检索）。
+>
+> 配色取自浔汐设计稿「灯下 · By Lamplight」晨纸（亮色）组：暖米白纸（`#F4EFE4`）+ 陶橙交互点（`#A9701F`），只用亮色。
 
-- **托盘常驻**：没有主窗口，启动后只在系统托盘出现。
-- **框选即译**：默认 `Alt+Q` 呼出遮罩，画面冻结压暗，拖拽框选后松手即开始。
-- **高分屏正确**：按显示器逐个建立坐标闭环，150% / 200% 缩放下框选范围与实际像素严格一致。
-- **本地 OCR**：RapidOCR 常驻内存，模型只加载一次；装了 GPU 版 onnxruntime 自动走显卡，否则 CPU，失败自动降级并在托盘提示。
-- **协议开放**：翻译走 OpenAI 协议，Gemini 兼容端点、DeepSeek、本地 Ollama、任何自建服务都只需改三个字段。
-- **结果浮窗**：无边框圆角置顶，可拖拽、复制、图钉固定，未固定时点击别处自动隐藏。
-- **本地存档**：每次翻译保存原文、译文、模型与原始截图，可回溯。
-- **可贴回 PDF**：识别截图来源的 PDF 与页码，把中文译文渲染成图片叠回原位置，另存为 `原名_zh.pdf`，原文件不动。
-- **手动便签**：结果窗一键打开页面预览，位置、大小、长宽比全部由你拖，像贴便利贴一样放到任意空白处。
+## 现在能用什么
+
+| 功能 | 状态 |
+|---|---|
+| 主界面论文列表（扫描目录 + 最近打开 + 拖入 PDF） | 可用 |
+| 阅读器：平滑滚动、Ctrl+滚轮缩放（25%~400%）、适合宽度、翻页 | 可用 |
+| 页面虚拟化：只渲染可见页 ±2 页，其余释放 | 可用 |
+| 高倍率清晰：300%/400% 按屏幕像素 1:1 重渲染，不再拉糊 | 可用 |
+| 阅读位置记忆（重启回到上次位置） | 可用 |
+| 框选一段 → 局部 200 DPI 渲染 → OCR → 翻译 → 便签落到选区下方 | 可用 |
+| 便签：白底、信纸式行线、极淡投影、高度贴合内容、可拖拽、随论文保存/恢复 | 可用 |
+| 便签拖左右边缘改宽度、悬停与选中样式 | 可用 |
+| 便签右键：复制译文 / 复制原文（自动去换行）/ 编辑文本 / 删除 | 可用 |
+| 摘要注入：工具栏「摘要」编辑，每次翻译自动带上 | 可用 |
+| 翻译失败生成红色便签，带「重试」按钮，原文保留可重试 | 可用 |
+| 大号编辑/摘要对话框（720×520，13pt） | 可用 |
+| 托盘常驻，关窗不退出 | 可用 |
 
 ## 环境要求
 
@@ -42,167 +54,181 @@ pip install -r requirements.txt
 
 启动：
 
-```powershell
-python run.py
+| 方式 | 行为 |
+|---|---|
+| 双击 `PaperTranslator.vbs` | 完全静默，不弹窗口（推荐，可发送到桌面快捷方式） |
+| 双击 `PaperTranslator.bat` | 等价，只是会闪一下黑框 |
+| `start.bat` / `python run.py` | 保留命令行，能直接看日志，排错用 |
+
+重复点启动脚本不会再开第二个进程：第二次启动会把已有主界面叫到前台。
+
+## 使用
+
+### 主界面
+
+- 启动后出现论文列表：文件名、便签数、最后打开时间。
+- **双击**打开阅读器；也可以把 PDF 拖进窗口，或点右上角「打开 PDF」。
+- 列表来源 = 设置里的论文目录（递归一层）+ 最近打开过的论文。
+- 关闭窗口只是收进托盘；托盘菜单「打开主界面」可以叫回来。
+
+### 阅读器
+
+| 操作 | 行为 |
+|---|---|
+| 滚轮 | 平滑滚动（带缓动） |
+| Ctrl + 滚轮 | 以鼠标为中心缩放（25% ~ 400%） |
+| 中键拖拽 | 平移 |
+| 左键拖拽页面空白 | 框选一段，松手开始识别翻译 |
+| 左键拖拽便签 | 移动便签 |
+| 左键拖拽便签左右边缘 | 改宽度，高度实时重算（出现左右控制点） |
+| 右键便签 | 编辑文本 / 复制译文 / 删除 |
+| `Ctrl+0` | 适合宽度 |
+| `PageUp` / `PageDown` | 上一页 / 下一页 |
+| `Ctrl+Home` / `Ctrl+End` | 首页 / 末页 |
+| `Ctrl+=` / `Ctrl+-` | 放大 / 缩小 |
+| `Esc` | 取消正在拖的框选 |
+
+工具栏可以直接输入页码、选择缩放比例。
+
+### 框选翻译
+
+1. 在页面上拖出一个矩形（小于 12×12 像素会被忽略）。
+2. 松手后高亮框保留，便签位置先出现一条「识别中…」，随后变「翻译中…」。
+3. 译文便签出现在选区正下方 4pt；下方放不下会依次改到上方、右侧。
+4. 便签可以拖走，松手即写盘；下次打开论文仍在原位。
+5. 识别不到文字时不生成便签，页面顶部浮一条提示。
+6. 翻译失败会留一张红色便签，内容保留，点便签里的「重试」重新翻译。
+
+点工具栏右侧「摘要」填写论文 abstract，每次翻译自动注入 system prompt（存在 `<论文>/meta.json`）。
+翻译失败后重试会重新读取摘要，改完不用重启程序。
+
+## 数据位置
+
+便签与元数据跟着论文走，放在 PDF 同目录的同名文件夹里：
+
 ```
+D:/Papers/clip.pdf
+D:/Papers/clip/
+├── meta.json          abstract、最后阅读页码与滚动位置
+├── notes.json         便签（rect 用 PDF 坐标，pt）
+└── images/            便签快照
+```
+
+论文所在目录不可写时，回退到 `%APPDATA%\PaperTranslator\notes\<pdf_hash>\`。
+应用自己的配置与日志也在 `%APPDATA%\PaperTranslator\`。
 
 ## 配置
 
-首次启动检测不到密钥时会自动弹出设置面板。也可以手动编辑 `%APPDATA%\PaperTranslator\config.json`（模板见 `config.example.json`）。
+首次启动检测不到密钥会弹出设置面板。也可以手改 `%APPDATA%\PaperTranslator\config.json`，模板见 `config.example.json`。
 
 ### 翻译服务预设
 
 | 预设 | 接口地址 | 默认模型 | 备注 |
 |---|---|---|---|
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.5-flash` | 使用官方 OpenAI 兼容端点，国内需代理 |
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` | 国内直连，Gemini 不可用时的替代 |
-| 本地 Ollama | `http://127.0.0.1:11434/v1` | `qwen2.5:7b` | 完全离线，API Key 随便填非空值 |
-| 模拟 | 无 | `mock` | 不联网，返回占位译文，用于验证界面 |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-3.5-flash-lite` | 国内需代理；`gemini-2.5-flash` 对该端点已 404 |
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` | 国内可直连 |
+| 本地 Ollama | `http://127.0.0.1:11434/v1` | `qwen2.5:7b` | 完全离线，API Key 随便填 |
+| 模拟 | 无 | `mock` | 不联网，用于验证界面流程 |
 
-密钥也可以放环境变量，优先级低于配置文件：`GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`。
+密钥也可以放环境变量（优先级低于配置文件）：`GEMINI_API_KEY` / `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`。
+
+### 翻译提示词
+
+在 **`app/config.py`** 里：
+
+- `PROMPT_INTRO`：开头一句“你是一个学术论文翻译助手。”
+- `PROMPT_TASK`：修复断行、结合摘要意译、保留术语的要求
+- `build_system_prompt(abstract)`：把 `【论文摘要】` 段插到两者之间
+
+注意：`config.json` 里的 `llm.system_prompt` 字段目前会被摘要注入覆盖（`translator.with_abstract()`），改它不生效。
 
 ### 代理
 
-按以下顺序自动解析，无需每次手填：
+按顺序自动解析，无需每次手填：
 
 1. 配置里的 `proxy`
 2. 环境变量 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`
 3. Windows 系统代理（读注册表 `Internet Settings`）
 
-设置面板的「测试连接」会真实发一条极短请求，用来确认密钥与网络是否可用。
+### 便签外观
 
-### 快捷键
+`config.json` 的 `ui` 段，改完重启生效：
 
-默认 `Alt+Q`，格式如 `ctrl+shift+a`、`alt+space`。必须在设置里改，避免手改文件后拼错。
-
-## 使用
-
-1. 运行 `python run.py`，托盘出现图标（左键单击也可触发翻译）。
-2. 在 Edge / Acrobat 里打开论文，按 `Alt+Q`。
-3. 拖拽框选要翻译的段落，松开鼠标。
-4. 译文浮窗出现在鼠标旁：`⧉` 复制，`⌖` 固定，`✕` 关闭，`Esc` 或点击别处隐藏。
-5. 记录与截图保存在 `%APPDATA%\PaperTranslator\`，托盘菜单可直接打开。
-
-首次框选前 OCR 需要约 1 秒预热，托盘会显示「加载中…」，加载完成后变为「CPU 就绪」或「GPU 就绪」。
-
-## 译文贴回 PDF
-
-前提是截图来自 PDF 阅读器，且该 PDF 在已配置的目录里。
-
-1. 设置面板里把论文所在目录加入 `pdf.dirs`（可以加多个）。
-2. 在 Edge 里打开 PDF，正常框选翻译。
-3. 如果定位成功，会在 PDF 同目录生成 `原名_zh.pdf`，并弹出「已贴回 PDF」提示。
-
-定位策略分两级：
-
-- **文本层匹配（首选）**：用 OCR 文本在该页文字层里模糊对齐，再用字符框取精确矩形。速度快、精度高，适合绝大多数电子版论文。
-- **模板匹配（兜底）**：PDF 是扫描件时，把各页渲染成缩略图与截图做多尺度匹配，命中后用高 DPI 精修坐标。较慢，且依赖页面清晰度。
-
-写回方式是把中文排版成 300 DPI 图片，再用 reportlab 生成 overlay、pypdf 合并到目标页。这样绕开了 CJK 字体嵌入的一堆坑，跨阅读器显示完全一致；代价是译文不可选中、不可搜索。
-
-> 原文件永远不会被修改。如果输出文件已存在会被覆盖，但源 PDF 只读。
-
-### 手动贴便签
-
-自动定位不一定每次都准，尤其是扫描版、截图跨栏或页面被缩放时。结果窗顶部的 `▤` 按钮可以直接把译文做成一张便签，位置由你决定：
-
-1. 翻译完成后点 `▤`。
-2. 弹出该页预览，便签框默认落在右下角；如果自动定位成功，会先摆到原文位置。
-3. 拖动便签内部移动位置；拖八个控制点调整大小与长宽比；在空白处直接拖拽可以新建一个。
-4. 顶部可切换页码和样式（便签 / 极简 / 覆盖原文）。
-5. 「适应内容」会按当前宽度把高度收窄到刚好放下。
-6. 点「贴上去」写入 `_zh.pdf`。
-
-便签默认叠加到已有的 `_zh.pdf` 上；贴错了的话，勾选「从空白重来」重新生成，或者直接删掉 `_zh.pdf`。
-
-## GPU 加速（可选）
-
-CPU 识别一段 800×500 的文字约 100~250ms，对整体体验影响不大。想让 RTX 显卡出力：
-
-```powershell
-pip uninstall -y onnxruntime onnxruntime-gpu
-pip install -r requirements-gpu.txt
-```
-
-`onnxruntime-gpu[cuda,cudnn]` 会通过 pip 自带 CUDA 12.8 运行时与 cuDNN 9，**不需要安装 CUDA Toolkit**，也不会与系统里已有的 CUDA 11.8 冲突。只要求 NVIDIA 驱动版本达标，可用 `nvidia-smi` 查看：
-
-| Driver Version | 结论 |
-|---|---|
-| `>= 570.x` | 完美支持 |
-| `527.41 ~ 569.x` | 大概率可用（minor version compatibility） |
-| `< 527.41` | 需要用 `onnxruntime-gpu==1.18.1`（CUDA 11.8 构建） |
-
-装好后重启程序，托盘状态会自动从「CPU 就绪」变成「GPU 就绪」，代码无需改动。若初始化失败会自动降级回 CPU 并提示原因。
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `note_font_size` | `9` | 字号，单位是**页面 pt**（和论文正文同一个坐标系） |
+| `note_line_height` | `1.8` | 行高倍数，给行线留空间 |
+| `note_rule_gap` | `3` | 灰线离文字底部的距离（pt） |
+| `note_rule_color` | `#DCDCDC` | 行线颜色 |
 
 ## 自检
 
 ```powershell
-# 端到端：OCR -> 定位 -> 回贴 -> Mock 翻译 -> 存档（全程不联网）
-python scripts/selftest.py
-
-# 离屏 UI 冒烟
-$env:QT_QPA_PLATFORM="offscreen"; python scripts/smoke_ui.py
-
-# 只验证 PDF 定位与回贴
-python scripts/pdf_demo.py
+# 64 项：渲染、缓存/虚拟化、缩放、滚动缓动、框选局部渲染、便签字号/行线/高度/落点、
+# 改宽度、摘要注入、OCR + Mock 翻译、失败便签与重试、编辑对话框、页码跳转、
+# 复制原文去换行、落盘/删除/重开恢复
+# 离线运行，自建临时 PDF，使用临时 APPDATA，不会碰真实配置
+$env:QT_QPA_PLATFORM="offscreen"; python scripts/reader_smoke.py
 ```
 
-自检产物在 `sample_output/`，包括裁切出的模拟截图、回贴前后的页面渲染图，可直接打开对比。
+## GPU 加速 OCR
 
-## 打包（可选）
+CPU 版和 GPU 版 `onnxruntime` 不能共存，按顺序执行：
 
 ```powershell
-pip install pyinstaller
-pyinstaller --noconfirm --windowed --name PaperTranslator ^
-  --collect-all rapidocr ^
-  --collect-binaries onnxruntime ^
-  --hidden-import PySide6.QtWidgets run.py
+pip uninstall -y onnxruntime
+pip install -r requirements-gpu.txt
 ```
 
-`--collect-all rapidocr` 必须加，否则模型与配置 yaml 不会被带进包里，运行时会报找不到模型。产物在 `dist/PaperTranslator/`。
+pip 安装的 `nvidia-*` wheel 把 cuBLAS / cuDNN 的 DLL 放在
+`site-packages/nvidia/*/bin`，不在 PATH 里；程序启动时会自动把这些目录加入 DLL 搜索路径，
+不需要手动配环境变量。
+
+装完重启，日志里的 OCR 状态会从「CPU 就绪（未检测到 CUDA）」变成「GPU 就绪」。
+实测 RTX 3090（驱动 617.42）：框选区域 OCR 从约 2.7s（含模型首跑）降到约 250ms，
+CUDA 初始化失败会自动降级 CPU 并提示原因。
 
 ## 目录结构
 
 ```
 run.py                  入口
+PaperTranslator.vbs     静默启动器（双击即用，不弹命令行）
+PaperTranslator.bat     同上，会闪一下黑框
+start.bat               命令行启动（带日志，调试用）
 app/
-  main.py               编排：托盘 / 热键 / 截图 / OCR / 翻译 / 弹窗
-  config.py             配置读写、服务预设、代理解析
-  hotkey.py             Win32 RegisterHotKey 全局热键
-  screenshot.py         分屏冻结遮罩与逐屏 DPR 裁剪
-  ocr_engine.py         RapidOCR 常驻线程与行序重排
-  translator.py         OpenAI 协议翻译层与错误映射
-  popup.py              无边框置顶结果窗
+  main.py               编排：托盘 + 主界面 + 阅读器窗口
+  single_instance.py    单实例：重复启动时叫出已有窗口
+  home.py               主界面：论文列表、拖放、右键菜单
+  library.py            论文目录扫描与时间描述
+  notes.py              sidecar：meta.json / notes.json / images
+  config.py             配置、provider 预设、提示词、代理解析
   settings.py           设置面板
   tray.py               托盘
-  pdf_locator.py        PDF 页面定位
-  pdf_patch.py          译文图片渲染与回贴
-  pdf_worker.py         回贴后台任务
-  storage.py            历史记录与截图存档
-  ui_theme.py           深色主题、QSS、图标绘制
+  reader/
+    window.py           阅读器窗口：工具栏、翻页、框选到便签的编排
+    view.py             QGraphicsView：缓动滚动、缩放、虚拟化、框选
+    page_item.py        页面项、渲染线程池、局部渲染、坐标换算
+    selection.py        选区数据与高亮框
+    note_item.py        便签项：行线、自动高度、拖拽/改宽度、右键菜单、重试
+    editor.py           大号多行编辑对话框（便签 / 摘要）
+  ocr_engine.py         RapidOCR 常驻线程、文本拼接与去换行
+  translator.py         OpenAI 协议翻译（摘要注入）
+  ui_theme.py           亮色主题（晨纸）、QSS、图标
+  logging_setup.py      日志与全局异常
 scripts/
-  selftest.py           端到端离线自检
-  smoke_ui.py           离屏 UI 冒烟
-  pdf_demo.py           PDF 定位与回贴演示
+  reader_smoke.py       阅读器与框选翻译的离屏冒烟
 ```
-
-## 隐私
-
-- 截图、原文、译文、日志全部只存在本机 `%APPDATA%\PaperTranslator\`。
-- 唯一的外发数据是**识别后的文字**，发送给你配置的翻译服务。
-- `config.json` 含密钥，已在 `.gitignore` 中排除；`config.example.json` 不含任何真实密钥。
-- 论文 PDF 与截图目录同样被忽略，不会被误提交。
 
 ## 已知限制
 
-- **旋转页**：`/Rotate` 为 90/270 的 PDF 页，回贴位置可能偏移，日志会给出警告。
-- **扫描版 PDF**：只能走模板匹配，页面缩放或裁剪较大时可能定位失败，此时不会生成 `_zh.pdf`，可改用手动便签。
-- **屏幕小字**：低于约 4pt 的渲染字号 OCR 容易出错，建议在阅读器里稍微放大再框选。
-- **双栏排版**：已按列重排，但标题跨栏时可能位置略有偏移，不影响翻译语义。
-- **PDF 回贴的译文不可选中**，这是图片方案的固有代价。
+- 页面按位图渲染。放大时按屏幕像素 1:1 重渲染（300% 就是 3 倍位图），
+  但渲染倍率上限 6 倍；同时为控内存，2.5 倍以上只保留可见页、不预取邻页，
+  快速滚动时会先看到占位白纸再出图。
+- 单文档窗口：多篇论文请开多个窗口（多标签后加）。
+- 便签的 `images/` 快照还没生成，目前只用文本渲染。
+- 便签没有做视口裁剪以外的批处理，单页上百条时可能开始掉帧。
+- 选区只允许落在单页内，跨页框选会被截断到起始页。
 
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。
-
-依赖许可均为宽松协议（PySide6 为 LGPL 动态链接，MIT 项目可用）：RapidOCR 为 Apache-2.0，onnxruntime / mss / openai / Pillow / rapidfuzz 为 MIT 系，pypdf / reportlab / pypdfium2 为 BSD 系。刻意避开了 AGPL 的 PyMuPDF 与 LGPL 的 pynput。

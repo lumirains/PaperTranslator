@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 import time
@@ -13,7 +14,14 @@ from typing import Protocol, runtime_checkable
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from .config import AppConfig, LLMConfig, PROVIDER_PRESETS, resolve_api_key, resolve_proxy
+from .config import (
+    AppConfig,
+    LLMConfig,
+    PROVIDER_PRESETS,
+    build_system_prompt,
+    resolve_api_key,
+    resolve_proxy,
+)
 
 log = logging.getLogger(__name__)
 
@@ -254,6 +262,12 @@ def describe_error(exc: Exception) -> tuple[str, bool]:
     return f"翻译失败：{exc}", True
 
 
+def with_abstract(cfg: AppConfig, abstract: str) -> AppConfig:
+    """把 abstract 注入 system prompt，不改调用方持有的配置。"""
+    llm = dataclasses.replace(cfg.llm, system_prompt=build_system_prompt(abstract))
+    return dataclasses.replace(cfg, llm=llm)
+
+
 def build_provider(cfg: AppConfig) -> LLMProvider:
     llm = cfg.llm.resolved()
     if llm.provider == "mock":
@@ -308,13 +322,13 @@ class TranslationService(QObject):
         self._worker: _TranslateWorker | None = None
         self._next_id = 0
 
-    def translate(self, text: str, cfg: AppConfig) -> int:
+    def translate(self, text: str, cfg: AppConfig, abstract: str = "") -> int:
         self.cancel()
         request_id = self._next_id
         self._next_id += 1
 
         try:
-            provider = build_provider(cfg)
+            provider = build_provider(with_abstract(cfg, abstract))
         except ProviderError as exc:
             # 用 0 延迟的信号回传，调用方统一处理
             self.failed.emit(request_id, str(exc), exc.retryable)

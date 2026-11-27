@@ -1,16 +1,13 @@
-# 文献翻译工具 - 核心依赖（CPU 版，默认）
+# 论文阅读器 - 核心依赖（CPU 版 OCR，默认）
 # 安装：pip install -r requirements.txt
-# 如需 GPU 加速：见 requirements-gpu.txt
+# GPU 加速：见 requirements-gpu.txt
 
 PySide6>=6.6
-mss>=9.0
 numpy>=1.26
 opencv-python-headless>=4.8
-Pillow>=10.0
 rapidocr>=3.10
 onnxruntime>=1.19
 openai>=1.40
-pypdf>=4.2
 pypdfium2>=4.30
+# 自检脚本 scripts/reader_smoke.py 用它生成临时 PDF
 reportlab>=4.0
-rapidfuzz>=3.6

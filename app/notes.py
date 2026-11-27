@@ -1,11 +1,9 @@
-"""便签数据（sidecar）。
+"""论文数据（sidecar）：与 PDF 同名的文件夹里的 meta.json / notes.json / images。
 
-便签不再「烧」进 PDF，而是独立存放：
-- 图片在 notes/images/<note_id>.png
-- 元数据在 notes/<pdf 哈希>.json
-
-PDF 只是在生成时按需读取这些数据并挂成注释，
-所以便签可以随时隐藏、删除、移动，原文永远是干净的。
+规则见 docs/reader-spec.md §5：
+- 便签目录 = `PDF 所在目录 / PDF 文件名（去扩展名）`
+- 该目录不可写时回退到 `%APPDATA%/PaperTranslator/notes/<pdf_hash>/`
+- 便签高度不入库，每次按宽度和文本现算，改字号改行距都不会裁字
 """
 
 from __future__ import annotations
@@ -13,81 +11,198 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import secrets
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .paths import APP_DIR
+from .paths import FALLBACK_NOTES_DIR
 
 log = logging.getLogger(__name__)
 
-NOTES_DIR = APP_DIR / "notes"
-IMAGES_DIR = NOTES_DIR / "images"
+
+# ---------------------------------------------------------------- 目录解析
+
+
+def pdf_key(pdf_path: str | Path) -> str:
+    """路径哈希：只用于回退目录，稳定且不会重名。"""
+    try:
+        resolved = str(Path(pdf_path).resolve())
+    except Exception:
+        resolved = str(pdf_path)
+    return hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:16]
+
+
+def primary_dir(pdf_path: str | Path) -> Path:
+    path = Path(pdf_path)
+    return path.parent / path.stem
+
+
+def fallback_dir(pdf_path: str | Path) -> Path:
+    return FALLBACK_NOTES_DIR / pdf_key(pdf_path)
+
+
+def _is_writable(directory: Path) -> bool:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / f".write_test_{secrets.token_hex(3)}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def existing_sidecar(pdf_path: str | Path) -> Path | None:
+    """只读场景用：返回已存在的便签目录，不创建任何东西。"""
+    for candidate in (primary_dir(pdf_path), fallback_dir(pdf_path)):
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def sidecar_dir(pdf_path: str | Path) -> Path:
+    """写入场景用：优先同名文件夹，不可写则回退到 APPDATA。"""
+    candidate = primary_dir(pdf_path)
+    if _is_writable(candidate):
+        return candidate
+    fallback = fallback_dir(pdf_path)
+    log.warning("论文目录不可写，便签改存：%s", fallback)
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def is_fallback(pdf_path: str | Path) -> bool:
+    return not primary_dir(pdf_path).is_dir()
+
+
+# ---------------------------------------------------------------- meta.json
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+@dataclass
+class PaperMeta:
+    pdf: str
+    abstract: str = ""
+    updated_at: str = ""
+    last_page: int = 0
+    last_scroll: float = 0.0
+
+
+def load_meta(pdf_path: str | Path) -> PaperMeta:
+    path = Path(pdf_path)
+    directory = existing_sidecar(path)
+    if directory is not None:
+        file = directory / "meta.json"
+        if file.exists():
+            try:
+                raw = json.loads(file.read_text(encoding="utf-8"))
+                return PaperMeta(
+                    pdf=str(path),
+                    abstract=str(raw.get("abstract", "")),
+                    updated_at=str(raw.get("updated_at", "")),
+                    last_page=max(0, int(raw.get("last_page", 0) or 0)),
+                    last_scroll=min(1.0, max(0.0, float(raw.get("last_scroll", 0.0) or 0.0))),
+                )
+            except Exception:
+                log.warning("meta.json 读取失败，按空摘要处理：%s", file)
+    return PaperMeta(pdf=str(path))
+
+
+def save_meta(meta: PaperMeta) -> Path:
+    directory = sidecar_dir(meta.pdf)
+    meta.updated_at = _now()
+    target = directory / "meta.json"
+    target.write_text(
+        json.dumps(asdict(meta), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return target
+
+
+# ---------------------------------------------------------------- notes.json
 
 
 @dataclass
 class Note:
-    note_id: str
-    page: int
-    rect: tuple[float, float, float, float]  # PDF 坐标 left, bottom, right, top
-    image: str  # PNG 绝对路径
-    text: str
-    style: str = "note"
-    visible: bool = True
-    created_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
+    """一条便签。
 
-    @property
-    def width(self) -> float:
-        return self.rect[2] - self.rect[0]
+    rect 使用页面坐标系（pt，PDF 左下原点）：left, bottom, right, top。
+    高度由内容决定，不存储；width 独立存储，便于拖宽度后仍能复现。
+    """
+
+    id: str
+    page: int
+    rect: tuple[float, float, float, float]
+    width: float
+    source_text: str = ""
+    translated_text: str = ""
+    image: str = ""
+    created_at: str = field(default_factory=_now)
+
+    @classmethod
+    def from_raw(cls, raw: dict) -> "Note":
+        rect = tuple(float(v) for v in raw["rect"])
+        if len(rect) != 4:
+            raise ValueError("rect 必须是 4 个数")
+        return cls(
+            id=str(raw["id"]),
+            page=max(0, int(raw["page"])),
+            rect=rect,  # type: ignore[arg-type]
+            width=float(raw.get("width") or (rect[2] - rect[0])),
+            source_text=str(raw.get("source_text", "")),
+            translated_text=str(raw.get("translated_text", "")),
+            image=str(raw.get("image", "")),
+            created_at=str(raw.get("created_at") or _now()),
+        )
+
+    def to_raw(self) -> dict:
+        return asdict(self)
 
     @property
     def height(self) -> float:
         return self.rect[3] - self.rect[1]
 
     def preview(self, limit: int = 28) -> str:
-        text = " ".join((self.text or "").split())
+        text = " ".join((self.translated_text or self.source_text or "").split())
         return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def new_note_id() -> str:
-    return datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+    return "n_" + datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + secrets.token_hex(2)
 
 
 class NoteStore:
-    """按 PDF 分组存取便签。"""
+    """按论文读写便签。"""
 
-    def __init__(self, root: Path | None = None) -> None:
-        self._root = root or NOTES_DIR
-        self._images = self._root / "images"
+    def __init__(self, pdf_path: str | Path) -> None:
+        self._pdf = Path(pdf_path)
 
     # ---------------------------------------------------------- 路径
-    def _ensure(self) -> None:
-        self._root.mkdir(parents=True, exist_ok=True)
-        self._images.mkdir(parents=True, exist_ok=True)
-
-    @staticmethod
-    def _key(pdf_path: str | Path) -> str:
-        try:
-            resolved = str(Path(pdf_path).resolve())
-        except Exception:
-            resolved = str(pdf_path)
-        return hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:16]
-
-    def json_path(self, pdf_path: str | Path) -> Path:
-        return self._root / f"{self._key(pdf_path)}.json"
+    @property
+    def directory(self) -> Path:
+        return sidecar_dir(self._pdf)
 
     @property
+    def json_path(self) -> Path:
+        directory = existing_sidecar(self._pdf)
+        return (directory or primary_dir(self._pdf)) / "notes.json"
+
     def images_dir(self) -> Path:
-        self._images.mkdir(parents=True, exist_ok=True)
-        return self._images
+        directory = self.directory / "images"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
 
     def image_path(self, note_id: str) -> Path:
-        return self.images_dir / f"{note_id}.png"
+        return self.images_dir() / f"{note_id}.png"
 
     # ---------------------------------------------------------- 读写
-    def load(self, pdf_path: str | Path) -> list[Note]:
-        path = self.json_path(pdf_path)
+    def load(self) -> list[Note]:
+        path = self.json_path
         if not path.exists():
             return []
         try:
@@ -99,74 +214,78 @@ class NoteStore:
         notes: list[Note] = []
         for item in raw.get("notes", []):
             try:
-                notes.append(
-                    Note(
-                        note_id=str(item["note_id"]),
-                        page=int(item["page"]),
-                        rect=tuple(float(v) for v in item["rect"]),  # type: ignore[arg-type]
-                        image=str(item.get("image", "")),
-                        text=str(item.get("text", "")),
-                        style=str(item.get("style", "note")),
-                        visible=bool(item.get("visible", True)),
-                        created_at=str(item.get("created_at", "")),
-                    )
-                )
+                notes.append(Note.from_raw(item))
             except Exception:
                 log.warning("跳过损坏的便签记录：%s", item)
         return notes
 
-    def save(self, pdf_path: str | Path, notes: list[Note]) -> None:
-        self._ensure()
+    def save(self, notes: list[Note]) -> Path:
+        target = self.json_path
+        target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "pdf": str(Path(pdf_path)),
-            "updated_at": datetime.now().isoformat(timespec="seconds"),
-            "notes": [asdict(note) for note in notes],
+            "pdf": str(self._pdf),
+            "updated_at": _now(),
+            "notes": [note.to_raw() for note in notes],
         }
-        self.json_path(pdf_path).write_text(
+        target.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        return target
 
     # ---------------------------------------------------------- 增删改
-    def add(self, pdf_path: str | Path, note: Note) -> list[Note]:
-        notes = self.load(pdf_path)
+    def add(self, note: Note) -> list[Note]:
+        notes = self.load()
         notes.append(note)
-        self.save(pdf_path, notes)
+        self.save(notes)
         return notes
 
-    def remove(self, pdf_path: str | Path, note_id: str) -> list[Note]:
-        notes = [n for n in self.load(pdf_path) if n.note_id != note_id]
-        self.save(pdf_path, notes)
+    def remove(self, note_id: str) -> list[Note]:
+        notes = [n for n in self.load() if n.id != note_id]
+        self.save(notes)
         return notes
 
-    def set_visible(self, pdf_path: str | Path, note_id: str, visible: bool) -> list[Note]:
-        notes = self.load(pdf_path)
-        for note in notes:
-            if note.note_id == note_id:
-                note.visible = visible
-        self.save(pdf_path, notes)
+    def update(self, note: Note) -> list[Note]:
+        notes = self.load()
+        for index, current in enumerate(notes):
+            if current.id == note.id:
+                notes[index] = note
+                break
+        self.save(notes)
         return notes
 
-    def update_rect(
-        self, pdf_path: str | Path, note_id: str, rect: tuple[float, float, float, float]
-    ) -> list[Note]:
-        notes = self.load(pdf_path)
-        for note in notes:
-            if note.note_id == note_id:
-                note.rect = rect
-        self.save(pdf_path, notes)
-        return notes
 
-    def counts(self, pdf_path: str | Path) -> tuple[int, int]:
-        notes = self.load(pdf_path)
-        visible = sum(1 for n in notes if n.visible)
-        return len(notes), visible
-
-
-_store: NoteStore | None = None
+def count_notes(pdf_path: str | Path) -> int:
+    """扫描列表用：不创建任何目录。"""
+    directory = existing_sidecar(pdf_path)
+    if directory is None:
+        return 0
+    path = directory / "notes.json"
+    if not path.exists():
+        return 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    notes = raw.get("notes")
+    return len(notes) if isinstance(notes, list) else 0
 
 
-def get_store() -> NoteStore:
-    global _store
-    if _store is None:
-        _store = NoteStore()
-    return _store
+def read_meta_updated_at(pdf_path: str | Path) -> str:
+    directory = existing_sidecar(pdf_path)
+    if directory is None:
+        return ""
+    path = directory / "meta.json"
+    if not path.exists():
+        return ""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    return str(raw.get("updated_at", ""))
+
+
+def open_folder(path: Path) -> None:
+    """尽量少写重复的 os.startfile 样板。"""
+    if os.name != "nt":
+        return
+    os.startfile(str(path))  # noqa: S606

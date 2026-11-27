@@ -3,27 +3,32 @@
     "provider": "gemini",
     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
     "api_key": "",
-    "model": "gemini-2.5-flash",
-    "system_prompt": "你是一个学术论文翻译助手。用户会输入一段通过 OCR 识别的英文论文片段（可能包含断行错误、单词粘连或轻微识别错字）。请你先在内部自动修复断行与拼写粘连，再结合学术语境给出通顺、准确的中文意译，保留关键英文专业术语或缩写（必要时在括号内附注英文原词）。直接输出译文，不要输出多余的寒暄或解释。",
+    "model": "gemini-3.5-flash-lite",
     "temperature": 0.2,
     "timeout": 90,
-    "max_retries": 2,
-    "stream_internal": false
+    "max_retries": 2
+  },
+  "library": {
+    "dirs": [
+      "D:/Papers"
+    ],
+    "recent": []
+  },
+  "reader": {
+    "default_zoom": "fit_width",
+    "page_gap": 16,
+    "render_dpi": 110,
+    "prefetch_pages": 2
   },
   "ocr": {
     "gpu": "auto"
   },
-  "pdf": {
-    "dirs": [],
-    "patch_mode": "note",
-    "auto_patch": false,
-    "render_dpi": 300
-  },
   "ui": {
-    "popup_width": 460,
-    "popup_max_height": 620
+    "note_font_size": 9,
+    "note_line_height": 1.8,
+    "note_rule_gap": 3,
+    "note_rule_color": "#DCDCDC"
   },
-  "hotkey": "alt+q",
   "proxy": "",
   "log_level": "INFO"
 }

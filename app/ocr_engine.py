@@ -7,15 +7,63 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
+import re
+import sys
+import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PySide6.QtCore import QObject, QThread, Signal
 
 log = logging.getLogger(__name__)
+
+# os.add_dll_directory 返回的句柄必须一直持有，否则目录会立刻失效
+_DLL_HANDLES: list = []
+
+
+def add_nvidia_dll_dirs() -> int:
+    """把 pip 安装的 cuBLAS / cuDNN DLL 目录加入搜索路径。
+
+    onnxruntime-gpu 1.32 + CUDA 13 的依赖来自 nvidia-* wheel，DLL 落在
+    site-packages/nvidia/<lib>/bin 下，不在 PATH 里，需要手动加。
+    """
+    if sys.platform != "win32":
+        return 0
+
+    try:
+        import site
+    except Exception:
+        return 0
+
+    roots: list[Path] = []
+    try:
+        for base in list(site.getsitepackages()) + [site.getusersitepackages()]:
+            roots.append(Path(base) / "nvidia")
+    except Exception:
+        return 0
+
+    added = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in ("*/bin/x86_64", "*/bin", "*/lib/x86_64"):
+            for directory in root.glob(pattern):
+                if not directory.is_dir():
+                    continue
+                try:
+                    _DLL_HANDLES.append(os.add_dll_directory(str(directory)))
+                    os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")
+                    added += 1
+                except OSError:
+                    continue
+    if added:
+        log.info("已加入 %d 个 NVIDIA DLL 目录", added)
+    return added
 
 STATUS_LOADING = "loading"
 STATUS_GPU = "gpu"
@@ -139,6 +187,28 @@ def build_text(lines: list[OcrLine], image_width: int) -> str:
     return join_lines(sort_lines(lines, image_width))
 
 
+_SOFT_HYPHEN = "\u00ad"
+_HYPHEN_BREAK = re.compile(r"(?<=\w)-\s*\n\s*(?=\w)")
+_ANY_BREAK = re.compile(r"\s*\n\s*")
+_MULTI_SPACE = re.compile(r"[ \t]{2,}")
+
+
+def flatten_text(text: str) -> str:
+    """把 OCR 的多行文本拼成一行，方便复制到别处。
+
+    - 行尾连字符 + 换行（informa-\\ntion）直接接上并去掉连字符；
+    - 其余换行换成空格；
+    - 连续空格压成一个。
+    """
+    if not text:
+        return ""
+    joined = text.replace(_SOFT_HYPHEN, "")
+    joined = _HYPHEN_BREAK.sub("", joined)
+    joined = _ANY_BREAK.sub(" ", joined)
+    joined = _MULTI_SPACE.sub(" ", joined)
+    return joined.strip()
+
+
 class _OcrWorker(QThread):
     status_changed = Signal(str, str)
     recognized = Signal(int, object)
@@ -150,12 +220,15 @@ class _OcrWorker(QThread):
         self._queue: queue.Queue = queue.Queue()
         self._engine: Any = None
         self._active_status = STATUS_LOADING
+        self._stop = threading.Event()
 
     # ---------------------------------------------------------- 对外
     def submit(self, request_id: int, image_rgb: np.ndarray) -> None:
         self._queue.put((request_id, image_rgb))
 
     def shutdown(self) -> None:
+        # 模型加载中无法打断，先记标记，让线程加载完就退出，不再做预热
+        self._stop.set()
         self._queue.put(None)
 
     @property
@@ -166,6 +239,8 @@ class _OcrWorker(QThread):
     def run(self) -> None:  # noqa: D401
         self._emit_status(STATUS_LOADING, "正在加载 OCR 模型…")
         if not self._load_engine():
+            return
+        if self._stop.is_set():
             return
 
         self._warmup()
@@ -205,9 +280,14 @@ class _OcrWorker(QThread):
         return RapidOCR(params=params)
 
     def _load_engine(self) -> bool:
+        add_nvidia_dll_dirs()  # 必须在 import onnxruntime 之前
         try:
             import onnxruntime as ort
 
+            # 只保留 ERROR 级日志：ORT 1.32 会为每个 provider 探测「插件 EP」，
+            # 探测不到就打一条 No registered plugin EP device 的 warning，
+            # 属于噪音，CUDA 实际是生效的。
+            ort.set_default_logger_severity(3)
             available = ort.get_available_providers()
         except Exception as exc:
             log.error("onnxruntime 不可用：%s", exc)
@@ -325,5 +405,5 @@ class OcrEngine(QObject):
 
     def shutdown(self) -> None:
         self._worker.shutdown()
-        if not self._worker.wait(3000):
+        if not self._worker.wait(6000):
             log.warning("OCR 线程未能正常结束")
