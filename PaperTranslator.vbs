@@ -16,4 +16,7 @@ End If
 
 shell.CurrentDirectory = root
 command = """" & pythonw & """ """ & root & "\run.py"""
-shell.Run command, 0, False
+' 这里必须用 1（正常显示）：0 会把“隐藏窗口”写进 STARTUPINFO，
+' Windows 会连程序自己的主窗口一起藏掉。pythonw 本身不带控制台，
+' 所以用 1 也不会闪黑框。
+shell.Run command, 1, False
