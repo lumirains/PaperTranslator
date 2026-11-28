@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QGraphicsDropShadowEffect, QWidget
 
 FONT_FAMILY = "Microsoft YaHei UI"
+
+# 图标资源：scripts/build_icon.py 生成
+ICON_PNG = Path(__file__).resolve().parent / "assets" / "icon.png"
 
 # 配色取自浔汐设计稿「灯下 · By Lamplight」晨纸（亮色）组：暖米白纸 + 陶橙交互点
 COLORS = {
@@ -313,7 +318,12 @@ def apply_shadow(widget: QWidget, blur: int = 28, dy: int = 6, alpha: int = 150)
 
 
 def make_app_icon(size: int = 64) -> QIcon:
-    """内存绘制托盘图标，避免依赖外部图片资源。"""
+    """应用图标：优先用 assets/icon.png，缺文件时退回内存绘制的兜底样式。"""
+    if ICON_PNG.is_file():
+        icon = QIcon(str(ICON_PNG))
+        if not icon.isNull():
+            return icon
+
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
 
