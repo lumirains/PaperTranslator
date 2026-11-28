@@ -90,5 +90,5 @@ class Tray(QObject):
         try:
             open_folder(APP_DIR)
         except Exception as exc:
-            log.error("打开配置目录失败：%s", exc)
+            log.error("打开数据目录失败：%s", exc)
             self.notify("打开失败", str(exc), error=True)

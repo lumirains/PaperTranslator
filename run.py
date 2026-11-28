@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from app import __app_name__
 from app.logging_setup import install_excepthook, setup_logging
-from app.paths import LOGS_DIR, ensure_dirs
+from app.paths import LOGS_DIR, ensure_dirs, migrate_legacy
 
 
 def main() -> int:
@@ -26,6 +26,7 @@ def main() -> int:
     ensure_dirs()
     setup_logging(LOGS_DIR)
     install_excepthook()
+    migrate_legacy()  # 首次便携启动时把旧 %APPDATA% 配置搬过来
 
     app = QApplication(sys.argv)
     app.setApplicationName(__app_name__)

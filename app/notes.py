@@ -2,7 +2,7 @@
 
 规则见 docs/reader-spec.md §5：
 - 便签目录 = `PDF 所在目录 / PDF 文件名（去扩展名）`
-- 该目录不可写时回退到 `%APPDATA%/PaperTranslator/notes/<pdf_hash>/`
+- 该目录不可写时回退到数据目录下的 `notes/<pdf_hash>/`（默认 `程序目录/data/notes/`）
 - 便签高度不入库，每次按宽度和文本现算，改字号改行距都不会裁字
 """
 
@@ -63,7 +63,7 @@ def existing_sidecar(pdf_path: str | Path) -> Path | None:
 
 
 def sidecar_dir(pdf_path: str | Path) -> Path:
-    """写入场景用：优先同名文件夹，不可写则回退到 APPDATA。"""
+    """写入场景用：优先同名文件夹，不可写则回退到数据目录。"""
     candidate = primary_dir(pdf_path)
     if _is_writable(candidate):
         return candidate

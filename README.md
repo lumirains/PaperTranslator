@@ -124,12 +124,15 @@ D:/Papers/clip/
 └── images/            便签快照
 ```
 
-论文所在目录不可写时，回退到 `%APPDATA%\PaperTranslator\notes\<pdf_hash>\`。
-应用自己的配置与日志也在 `%APPDATA%\PaperTranslator\`。
+论文所在目录不可写时，便签回退到数据目录下的 `notes\<pdf_hash>\`。
+
+应用自己的配置、日志、缓存都在程序目录的 `data\` 里（`config.json`、`logs\`、`cache\`），
+整个 `PaperTranslator` 文件夹可以直接拷走；程序目录不可写时自动回退到
+`%APPDATA%\PaperTranslator\`。
 
 ## 配置
 
-首次启动检测不到密钥会弹出设置面板。也可以手改 `%APPDATA%\PaperTranslator\config.json`，模板见 `config.example.json`。
+首次启动检测不到密钥会弹出设置面板。也可以手改程序目录下的 `data\config.json`，模板见 `config.example.json`。
 
 ### 翻译服务预设
 
@@ -177,7 +180,7 @@ D:/Papers/clip/
 # 64 项：渲染、缓存/虚拟化、缩放、滚动缓动、框选局部渲染、便签字号/行线/高度/落点、
 # 改宽度、摘要注入、OCR + Mock 翻译、失败便签与重试、编辑对话框、页码跳转、
 # 复制原文去换行、落盘/删除/重开恢复
-# 离线运行，自建临时 PDF，使用临时 APPDATA，不会碰真实配置
+# 离线运行，自建临时 PDF，使用临时数据目录，不会碰真实配置
 $env:QT_QPA_PLATFORM="offscreen"; python scripts/reader_smoke.py
 ```
 
@@ -229,6 +232,8 @@ CUDA 初始化失败会自动降级 CPU 并提示原因。
 └── scripts/
     └── reader_smoke.py     阅读器与框选翻译的离屏冒烟
 ```
+
+> 首次运行会在程序目录生成 `data/`（`config.json`、`logs/`、`cache/`），已列入 `.gitignore`，不进版本库。
 
 ## 已知限制
 

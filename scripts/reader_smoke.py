@@ -23,6 +23,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # 临时 APPDATA：冒烟测试不碰真实配置，也不会写进用户目录
 _SMOKE_APPDATA = Path(tempfile.mkdtemp(prefix="pt_appdata_"))
 os.environ["APPDATA"] = str(_SMOKE_APPDATA)
+# 便携模式下数据目录默认在程序目录，测试同样隔离到临时位置
+os.environ["PAPERTRANSLATOR_HOME"] = str(_SMOKE_APPDATA / "PaperTranslator")
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QImage, QPainter
