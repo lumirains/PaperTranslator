@@ -1,10 +1,11 @@
 """用图像生成模型产出 PaperTranslator 的图标源图（可执行文件），再打包成 icon.png / icon.ico。
 
 用法：
-    python scripts/generate_icon.py [参考图路径]
+    python scripts/generate_icon.py <参考图路径>
 
-参考图默认取同系列的二次元圆形头像（Xunxi 的 icon.png），用来锚定画风。
+参考图用来锚定画风，任意一张风格相近的插画即可。
 生成需要账户里有可用的付费额度（图片生成按张计费，失败会返回 err_code 402）。
+依赖本机的 mcode-tools 命令行，这里仅作生成流程记录。
 
 产物：
     app/assets/icon.png   1024x1024 RGBA，窗口标题栏 / 任务栏用
@@ -27,10 +28,6 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "app" / "assets"
 CANVAS = 1024
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
-
-DEFAULT_REFERENCE = Path(
-    r"D:\Projects\QQAgent\Xunxi-dev-package\Xunxi\resources\app\assets\icon.png"
-)
 
 PROMPT = (
     "An app icon for a desktop PDF paper reader and translation app, drawn in the style of "
@@ -138,7 +135,10 @@ def package(source: Path) -> tuple[Path, Path]:
 
 
 def main() -> int:
-    reference = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else DEFAULT_REFERENCE
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    reference = Path(sys.argv[1]).resolve()
     if not reference.is_file():
         print(f"找不到参考图：{reference}")
         return 1
