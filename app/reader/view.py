@@ -78,8 +78,9 @@ class ReaderView(QGraphicsView):
         self._update_timer.timeout.connect(self._update_pages)
         self.verticalScrollBar().valueChanged.connect(lambda _value: self._schedule_update(40))
 
-        # 缩放/滚动停稳后的清晰化补渲：needs_render 的 1.25 阈值只保证"位图不落后 25%"，
-        # 停在阈值内时位图与屏幕像素 1:1 有偏差，文字会有上采样模糊（缩放后发糊、再缩一格才好）。
+        # 清晰化补渲：needs_render 的 1.25 阈值只保证"位图不落后 25%"，停在阈值内时
+        # 位图与屏幕像素 1:1 有偏差，文字会发糊。缩放一变化就安排补渲（同帧事件合并），
+        # 每次渲染完成后若仍有偏差会自动再来一轮，直到像素 1:1。
         self._sharpen_timer = QTimer(self)
         self._sharpen_timer.setSingleShot(True)
         self._sharpen_timer.setInterval(180)
@@ -213,6 +214,9 @@ class ReaderView(QGraphicsView):
 
         self.zoom_changed.emit(scale)
         self._schedule_update(120)
+        # 只要动了缩放就重渲：同一帧内的多个缩放事件合并成一次，
+        # 队列里过期的渲染请求会被取消，串行队列始终渲最新倍率
+        self._schedule_sharpen(0)
 
     # ---------------------------------------------------------- 滚动
     def scroll_fraction(self) -> float:
@@ -320,6 +324,10 @@ class ReaderView(QGraphicsView):
     def _schedule_update(self, delay_ms: int = 40) -> None:
         self._update_timer.start(max(0, int(delay_ms)))
 
+    def _schedule_sharpen(self, delay_ms: int = 0) -> None:
+        """安排一次清晰化补渲；delay 0 表示下一轮事件循环立即执行。"""
+        self._sharpen_timer.start(max(0, int(delay_ms)))
+
     def _update_pages(self) -> None:
         if not self._items or self._renderer is None:
             return
@@ -356,8 +364,9 @@ class ReaderView(QGraphicsView):
             self._page_index = current
             self.page_changed.emit(current)
 
-        # 停稳后自愈：缩放或滚动结束 180ms 后，把可见页补渲到与屏幕像素 1:1
-        self._sharpen_timer.start()
+        # 停稳后自愈：滚动/缩放结束片刻，把可见页补到与屏幕像素 1:1
+        if not self._sharpen_timer.isActive():
+            self._schedule_sharpen(150)
 
     def _sharpen_pass(self) -> None:
         """清晰化补渲：绕过 needs_render 的 1.25 阈值，把可见页补到目标倍率（偏差 >2% 才触发）。"""
@@ -376,8 +385,18 @@ class ReaderView(QGraphicsView):
                 item.begin_render(request_id, scale)
 
     def _on_rendered(self, request_id: int, page_index: int, image: object, scale: float) -> None:
-        if 0 <= page_index < len(self._items):
-            self._items[page_index].accept_image(request_id, image, scale)
+        if not (0 <= page_index < len(self._items)):
+            return
+        item = self._items[page_index]
+        item.accept_image(request_id, image, scale)
+        # 渲完仍与目标倍率有偏差（连续缩放期间目标已变，或请求被合并）→ 立即再来一轮，
+        # 直到可见页与屏幕像素 1:1。每轮都会走 begin_render 登记新请求号，结果不会被丢弃。
+        target = self._render_scale_target()
+        if item.has_bitmap and abs(item.render_scale - target) > max(0.02, target * 0.02):
+            viewport = self.mapToScene(self.viewport().rect()).boundingRect()
+            rect = item.sceneBoundingRect()
+            if rect.bottom() >= viewport.top() and rect.top() <= viewport.bottom():
+                self._schedule_sharpen(0)
 
     def _on_render_failed(self, page_index: int, message: str) -> None:
         if 0 <= page_index < len(self._items):

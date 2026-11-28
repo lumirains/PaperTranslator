@@ -117,8 +117,15 @@ class _RenderTask(QRunnable):
         self._page_index = page_index
         self._request_id = request_id
         self._scale = scale
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """排队中的任务作废（正在跑的拦不住，渲完会被请求号判旧丢弃）。"""
+        self._cancelled = True
 
     def run(self) -> None:  # noqa: D401
+        if self._cancelled:
+            return
         try:
             if not self._path.exists():
                 raise FileNotFoundError(f"文件已不存在：{self._path.name}")
@@ -180,7 +187,6 @@ class PageRenderer(QObject):
         self._closed = False
         self._inflight: dict[int, tuple[int, float]] = {}
         self._tasks: dict[int, _RenderTask] = {}
-        self._wanted: dict[int, float] = {}
 
     def request(self, page_index: int, scale: float) -> int:
         if self._closed:
@@ -190,9 +196,6 @@ class PageRenderer(QObject):
         if existing is not None:
             rid, running_scale = existing
             if abs(running_scale - scale) <= max(0.05, running_scale * 0.12):
-                # 与在飞任务接近：合并请求，但记下最新想要的倍率；
-                # 任务完成后若与它不一致，会自动补渲收敛（见 _finish）。
-                self._wanted[page_index] = scale
                 return rid
 
         self._seq += 1
@@ -201,8 +204,13 @@ class PageRenderer(QObject):
         task.setAutoDelete(False)  # Python 侧持有引用，任务结束再释放
         task.signals.done.connect(self._on_done)
         task.signals.failed.connect(self._on_failed)
+        # 同一页排队的旧任务直接作废：串行队列始终优先渲最新倍率；
+        # 正在跑的那个拦不住（已过启动检查），渲完会被请求号判旧丢弃。
+        for old_rid, old_task in list(self._tasks.items()):
+            if old_task._page_index == page_index:
+                old_task.cancel()
+                self._tasks.pop(old_rid, None)
         self._inflight[page_index] = (request_id, scale)
-        self._wanted[page_index] = scale
         self._tasks[request_id] = task
         self._pool.start(task)
         return request_id
@@ -216,7 +224,6 @@ class PageRenderer(QObject):
         self._pool.waitForDone(3000)
         self._inflight.clear()
         self._tasks.clear()
-        self._wanted.clear()
 
     # ---------------------------------------------------------- 内部
     def _on_done(self, request_id: int, page_index: int, image: object, scale: float) -> None:
@@ -232,11 +239,6 @@ class PageRenderer(QObject):
         current = self._inflight.get(page_index)
         if current is not None and current[0] == request_id:
             self._inflight.pop(page_index, None)
-            finished_scale = current[1]
-            wanted = self._wanted.pop(page_index, None)
-            # 连续缩放期间被合并的请求：任务完成后若最新倍率与刚渲出的不一致，补一次收敛
-            if wanted is not None and not self._closed and abs(wanted - finished_scale) > max(0.02, finished_scale * 0.03):
-                self.request(page_index, wanted)
 
 
 class PageItem(QGraphicsObject):
