@@ -1,4 +1,14 @@
-# PaperTranslator
+<p align="center">
+  <img src="app/assets/icon.png" width="128" alt="PaperTranslator icon">
+</p>
+
+<h1 align="center">PaperTranslator</h1>
+
+<p align="center">
+  <strong>原文留在纸上，译文落在纸边。</strong>
+</p>
+
+---
 
 个人自用的 Windows 桌面论文阅读器：内置 PDF 阅读，框选一段英文，OCR 识别后翻译成中文便签，便签出现在原文位置、随时能拖走。
 
