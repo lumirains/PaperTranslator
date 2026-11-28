@@ -201,32 +201,33 @@ CUDA 初始化失败会自动降级 CPU 并提示原因。
 ## 目录结构
 
 ```
-run.py                  入口
-PaperTranslator.vbs     静默启动器（双击即用，不弹命令行）
-PaperTranslator.bat     同上，会闪一下黑框
-start.bat               命令行启动（带日志，调试用）
-app/
-  main.py               编排：托盘 + 主界面 + 阅读器窗口
-  single_instance.py    单实例：重复启动时叫出已有窗口
-  home.py               主界面：论文列表、拖放、右键菜单
-  library.py            论文目录扫描与时间描述
-  notes.py              sidecar：meta.json / notes.json / images
-  config.py             配置、provider 预设、提示词、代理解析
-  settings.py           设置面板
-  tray.py               托盘
-  reader/
-    window.py           阅读器窗口：工具栏、翻页、框选到便签的编排
-    view.py             QGraphicsView：缓动滚动、缩放、虚拟化、框选
-    page_item.py        页面项、渲染线程池、局部渲染、坐标换算
-    selection.py        选区数据与高亮框
-    note_item.py        便签项：行线、自动高度、拖拽/改宽度、右键菜单、重试
-    editor.py           大号多行编辑对话框（便签 / 摘要）
-  ocr_engine.py         RapidOCR 常驻线程、文本拼接与去换行
-  translator.py         OpenAI 协议翻译（摘要注入）
-  ui_theme.py           亮色主题（晨纸）、QSS、图标
-  logging_setup.py      日志与全局异常
-scripts/
-  reader_smoke.py       阅读器与框选翻译的离屏冒烟
+.
+├── run.py                  入口
+├── PaperTranslator.vbs     静默启动器（双击即用，不弹命令行）
+├── PaperTranslator.bat     同上，会闪一下黑框
+├── start.bat               命令行启动（带日志，调试用）
+├── app/
+│   ├── main.py             编排：托盘 + 主界面 + 阅读器窗口
+│   ├── single_instance.py  单实例：重复启动时叫出已有窗口
+│   ├── home.py             主界面：论文列表、拖放、右键菜单
+│   ├── library.py          论文目录扫描与时间描述
+│   ├── notes.py            sidecar：meta.json / notes.json / images
+│   ├── config.py           配置、provider 预设、提示词、代理解析
+│   ├── settings.py         设置面板
+│   ├── tray.py             托盘
+│   ├── reader/
+│   │   ├── window.py       阅读器窗口：工具栏、翻页、框选到便签的编排
+│   │   ├── view.py         QGraphicsView：缓动滚动、缩放、虚拟化、框选
+│   │   ├── page_item.py    页面项、渲染线程池、局部渲染、坐标换算
+│   │   ├── selection.py    选区数据与高亮框
+│   │   ├── note_item.py    便签项：行线、自动高度、拖拽/改宽度、右键菜单、重试
+│   │   └── editor.py       大号多行编辑对话框（便签 / 摘要）
+│   ├── ocr_engine.py       RapidOCR 常驻线程、文本拼接与去换行
+│   ├── translator.py       OpenAI 协议翻译（摘要注入）
+│   ├── ui_theme.py         亮色主题（晨纸）、QSS、图标
+│   └── logging_setup.py    日志与全局异常
+└── scripts/
+    └── reader_smoke.py     阅读器与框选翻译的离屏冒烟
 ```
 
 ## 已知限制
