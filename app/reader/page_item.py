@@ -180,6 +180,7 @@ class PageRenderer(QObject):
         self._closed = False
         self._inflight: dict[int, tuple[int, float]] = {}
         self._tasks: dict[int, _RenderTask] = {}
+        self._wanted: dict[int, float] = {}
 
     def request(self, page_index: int, scale: float) -> int:
         if self._closed:
@@ -189,6 +190,9 @@ class PageRenderer(QObject):
         if existing is not None:
             rid, running_scale = existing
             if abs(running_scale - scale) <= max(0.05, running_scale * 0.12):
+                # 与在飞任务接近：合并请求，但记下最新想要的倍率；
+                # 任务完成后若与它不一致，会自动补渲收敛（见 _finish）。
+                self._wanted[page_index] = scale
                 return rid
 
         self._seq += 1
@@ -198,6 +202,7 @@ class PageRenderer(QObject):
         task.signals.done.connect(self._on_done)
         task.signals.failed.connect(self._on_failed)
         self._inflight[page_index] = (request_id, scale)
+        self._wanted[page_index] = scale
         self._tasks[request_id] = task
         self._pool.start(task)
         return request_id
@@ -211,6 +216,7 @@ class PageRenderer(QObject):
         self._pool.waitForDone(3000)
         self._inflight.clear()
         self._tasks.clear()
+        self._wanted.clear()
 
     # ---------------------------------------------------------- 内部
     def _on_done(self, request_id: int, page_index: int, image: object, scale: float) -> None:
@@ -226,6 +232,11 @@ class PageRenderer(QObject):
         current = self._inflight.get(page_index)
         if current is not None and current[0] == request_id:
             self._inflight.pop(page_index, None)
+            finished_scale = current[1]
+            wanted = self._wanted.pop(page_index, None)
+            # 连续缩放期间被合并的请求：任务完成后若最新倍率与刚渲出的不一致，补一次收敛
+            if wanted is not None and not self._closed and abs(wanted - finished_scale) > max(0.02, finished_scale * 0.03):
+                self.request(page_index, wanted)
 
 
 class PageItem(QGraphicsObject):
@@ -325,6 +336,11 @@ class PageItem(QGraphicsObject):
     @property
     def has_bitmap(self) -> bool:
         return self._pixmap is not None
+
+    @property
+    def render_scale(self) -> float:
+        """当前位图的渲染倍率；没有位图时为 0。"""
+        return self._render_scale
 
     # ---------------------------------------------------------- 绘制
     def paint(self, painter: QPainter, option, widget=None) -> None:  # noqa: N802

@@ -78,6 +78,13 @@ class ReaderView(QGraphicsView):
         self._update_timer.timeout.connect(self._update_pages)
         self.verticalScrollBar().valueChanged.connect(lambda _value: self._schedule_update(40))
 
+        # 缩放/滚动停稳后的清晰化补渲：needs_render 的 1.25 阈值只保证"位图不落后 25%"，
+        # 停在阈值内时位图与屏幕像素 1:1 有偏差，文字会有上采样模糊（缩放后发糊、再缩一格才好）。
+        self._sharpen_timer = QTimer(self)
+        self._sharpen_timer.setSingleShot(True)
+        self._sharpen_timer.setInterval(180)
+        self._sharpen_timer.timeout.connect(self._sharpen_pass)
+
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setInterval(16)
         self._scroll_timer.timeout.connect(self._step_scroll)
@@ -143,6 +150,7 @@ class ReaderView(QGraphicsView):
 
     def _clear_document(self) -> None:
         self._update_timer.stop()
+        self._sharpen_timer.stop()
         self._stop_scroll()
         self._selecting = False
         self._sel_page = None
@@ -347,6 +355,25 @@ class ReaderView(QGraphicsView):
         if current != self._page_index:
             self._page_index = current
             self.page_changed.emit(current)
+
+        # 停稳后自愈：缩放或滚动结束 180ms 后，把可见页补渲到与屏幕像素 1:1
+        self._sharpen_timer.start()
+
+    def _sharpen_pass(self) -> None:
+        """清晰化补渲：绕过 needs_render 的 1.25 阈值，把可见页补到目标倍率（偏差 >2% 才触发）。"""
+        if not self._items or self._renderer is None:
+            return
+        scale = self._render_scale_target()
+        viewport = self.mapToScene(self.viewport().rect()).boundingRect()
+        for item in self._items:
+            rect = item.sceneBoundingRect()
+            if rect.bottom() < viewport.top() or rect.top() > viewport.bottom():
+                continue
+            if not item.has_bitmap:
+                continue
+            if abs(item.render_scale - scale) > max(0.02, scale * 0.02):
+                request_id = self._renderer.request(item.page_index, scale)
+                item.begin_render(request_id, scale)
 
     def _on_rendered(self, request_id: int, page_index: int, image: object, scale: float) -> None:
         if 0 <= page_index < len(self._items):
