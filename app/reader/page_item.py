@@ -21,8 +21,8 @@ from .highlight_item import HighlightLayer
 log = logging.getLogger(__name__)
 
 PAGE_BG = QColor("#FFFFFF")
-PAGE_BORDER = QColor(0, 0, 0, 38)
-PAGE_HINT = QColor("#B4B4B4")
+PAGE_BORDER = QColor("#E8DFCC")
+PAGE_HINT = QColor("#9A8F7B")
 
 # 渲染上限：高倍率只渲染可见页（见 ReaderView._update_pages），
 # 6x 时 Letter 页面约 3672×4752（约 70MB），单页可接受

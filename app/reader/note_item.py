@@ -18,18 +18,18 @@ from ..notes import Note
 from ..ui_theme import FONT_FAMILY
 from .page_item import PageItem
 
-NOTE_BG = QColor("#FFFFFF")
-NOTE_BORDER = QColor("#E4DCCB")
-NOTE_BORDER_HOVER = QColor("#B9AE98")
+NOTE_BG = QColor("#FFFDF7")
+NOTE_BORDER = QColor("#E8DFCC")
+NOTE_BORDER_HOVER = QColor("#D6CBB4")
 NOTE_BORDER_SELECTED = QColor("#A9701F")
-NOTE_TEXT = QColor("#2B2B2B")
-NOTE_TEXT_DIM = QColor("#8C8C8C")
+NOTE_TEXT = QColor("#38312A")
+NOTE_TEXT_DIM = QColor("#9A8F7B")
 NOTE_TEXT_ERROR = QColor("#A8503F")
-NOTE_BORDER_ERROR = QColor("#C26A57")
+NOTE_BORDER_ERROR = QColor("#A8503F")
 
-PAD_X = 6.0
-PAD_Y = 5.0
-RADIUS = 4.0
+PAD_X = 8.0
+PAD_Y = 7.0
+RADIUS = 12.0
 RETRY_W = 54.0
 RETRY_H = 22.0
 RETRY_GAP = 6.0
@@ -37,9 +37,7 @@ RETRY_GAP = 6.0
 MIN_NOTE_WIDTH = 120.0
 PAGE_MARGIN = 24.0
 EDGE_GRAB = 6.0  # 左右边缘的可抓取宽度
-HANDLE_W = 3.0
-HANDLE_H = 18.0
-SHADOW_PAD = 4.0  # boundingRect 向外扩，给投影和宽度控制点留位置
+SHADOW_PAD = 10.0  # boundingRect 向外扩，给投影留位置
 
 
 class NoteItem(QGraphicsObject):
@@ -188,14 +186,14 @@ class NoteItem(QGraphicsObject):
         rect = QRectF(0.0, 0.0, self._width, self._height)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # 极淡投影：几层圆角矩形叠出柔边，拖动/选中时略加深
+        # 柔和投影：几层圆角矩形叠出边缘，拖动/选中时略加深
         active = self._dragging or self._resizing
-        base_alpha = 40 if active else 26
+        base_alpha = 44 if active else 30
         painter.setPen(Qt.PenStyle.NoPen)
-        for spread, factor in ((3.0, 0.3), (1.5, 0.55), (0.0, 1.0)):
-            painter.setBrush(QColor(0, 0, 0, int(base_alpha * factor)))
+        for spread, factor in ((6.0, 0.25), (3.0, 0.45), (1.0, 0.8), (0.0, 1.0)):
+            painter.setBrush(QColor(56, 49, 42, int(base_alpha * factor)))
             painter.drawRoundedRect(
-                rect.adjusted(-spread, -spread + 1.2, spread, spread + 1.8),
+                rect.adjusted(-spread, -spread + 2.0, spread, spread + 2.5),
                 RADIUS + spread,
                 RADIUS + spread,
             )
@@ -203,6 +201,13 @@ class NoteItem(QGraphicsObject):
         painter.setBrush(NOTE_BG)
         painter.setPen(QPen(self._border_color(), 1.0))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), RADIUS, RADIUS)
+
+        if self._state == "error":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(NOTE_BORDER_ERROR)
+            painter.drawRoundedRect(
+                QRectF(12.0, 0.5, max(8.0, self._width - 24.0), 2.5), 1.2, 1.2
+            )
 
         if self._state != "error" and self._line_count > 0:
             painter.setPen(QPen(self._rule_color, 0.8))
@@ -225,31 +230,13 @@ class NoteItem(QGraphicsObject):
         if self._state == "error" and not self._retry_rect.isNull():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(NOTE_BORDER_ERROR, 1.0))
-            painter.drawRoundedRect(self._retry_rect, 4.0, 4.0)
+            painter.drawRoundedRect(self._retry_rect, 6.0, 6.0)
             font = self._make_font()
             font.setBold(True)
             painter.setFont(font)
             painter.setPen(NOTE_BORDER_ERROR)
             painter.drawText(self._retry_rect, Qt.AlignmentFlag.AlignCenter, "重试")
             painter.setFont(self._make_font())
-
-        if self.isSelected():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(NOTE_BORDER_SELECTED)
-            middle = self._height / 2.0
-            painter.drawRoundedRect(
-                QRectF(-HANDLE_W / 2.0, middle - HANDLE_H / 2.0, HANDLE_W, HANDLE_H), 1.5, 1.5
-            )
-            painter.drawRoundedRect(
-                QRectF(
-                    self._width - HANDLE_W / 2.0,
-                    middle - HANDLE_H / 2.0,
-                    HANDLE_W,
-                    HANDLE_H,
-                ),
-                1.5,
-                1.5,
-            )
 
     # ---------------------------------------------------------- 交互
     def _edge_at(self, local: QPointF) -> str:

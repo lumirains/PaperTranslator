@@ -594,7 +594,7 @@ def main() -> int:
         from PySide6.QtCore import QEvent
         from PySide6.QtGui import QMouseEvent
 
-        from app.highlights import HighlightStore
+        from app.highlights import HighlightStore, Stroke
 
         hl_cfg = SmokeConfig()
         hl_cfg.llm.provider = "mock"
@@ -683,6 +683,22 @@ def main() -> int:
             f"{layer.count} 笔",
         )
 
+        page1 = hl_view.page_item(1)
+        flat_start = page1.pos() + QPointF(80.0, 300.0)
+        hl_view._begin_stroke(page1, flat_start)
+        for step in range(1, 8):
+            hl_view._extend_stroke(
+                flat_start + QPointF(step * 26.0, 3.0 if step % 2 else -3.0)
+            )
+        hl_view._finish_stroke()
+        flat_stroke = page1.highlights.strokes()[-1]
+        check(
+            "近水平笔画自动拉直",
+            len(flat_stroke.points) == 2
+            and abs(flat_stroke.points[0][1] - flat_stroke.points[1][1]) < 0.01,
+            f"{len(flat_stroke.points)} 个点",
+        )
+
         hl_window.close()
         app.processEvents()
         reopened_hl = SmokeReader(pdf, hl_cfg)
@@ -699,7 +715,18 @@ def main() -> int:
 
         print("18) 本地部署与代理")
         from app.config import is_loopback_url, provider_needs_key
+        from app.reader.highlight_item import _straighten_if_horizontal
         from app.translator import build_provider
+
+        diagonal = Stroke(
+            id="s_diag",
+            page=0,
+            width=12,
+            color="#F2C94C",
+            points=[(0.0, 100.0), (40.0, 120.0), (80.0, 145.0), (120.0, 170.0)],
+        )
+        _straighten_if_horizontal(diagonal)
+        check("明显斜线保持原样", len(diagonal.points) == 4, f"{len(diagonal.points)} 个点")
 
         check(
             "本机地址识别",

@@ -62,6 +62,28 @@ def _stroke_distance(stroke: Stroke, x: float, y: float) -> float:
     return best
 
 
+def _straighten_if_horizontal(stroke: Stroke) -> None:
+    """手画得差不多是水平的，就拉成一条真正的横线。
+
+    只处理「横向跨度够长、上下漂移不大」的笔画；明显斜线保持原样，
+    避免把用户想画的对角线也强行掰平。
+    """
+    points = stroke.points
+    if len(points) < 3:
+        return
+    xs = [point[0] for point in points]
+    ys = [point[1] for point in points]
+    span = max(xs) - min(xs)
+    drift = max(ys) - min(ys)
+    if span < 40.0:
+        return
+    if drift > max(stroke.width, span * 0.12):
+        return
+
+    mean_y = sum(ys) / len(ys)
+    stroke.points = [(min(xs), mean_y), (max(xs), mean_y)]
+
+
 class HighlightLayer(QGraphicsItem):
     def __init__(self, page: QGraphicsItem) -> None:
         super().__init__(page)
@@ -131,6 +153,8 @@ class HighlightLayer(QGraphicsItem):
         stroke = self._live
         self._live = None
         if stroke is not None:
+            _straighten_if_horizontal(stroke)
+            self._paths.pop(stroke.id, None)
             self.update()
         return stroke
 

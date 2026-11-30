@@ -65,7 +65,7 @@ class PaperDelegate(QStyledItemDelegate):
             border = QColor(COLORS["border"])
 
         path = QPainterPath()
-        path.addRoundedRect(rect, 8.0, 8.0)
+        path.addRoundedRect(rect, 12.0, 12.0)
         painter.fillPath(path, background)
         painter.setPen(QPen(border, 1.0))
         painter.drawPath(path)

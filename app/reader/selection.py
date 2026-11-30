@@ -16,7 +16,8 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QGraphicsItem
 
 SELECTION_BORDER = QColor("#A9701F")
-SELECTION_FILL = QColor(169, 112, 31, 38)
+SELECTION_FILL = QColor(169, 112, 31, 31)  # 约 12% 陶橙
+SELECTION_HANDLE_BG = QColor("#FFFDF7")
 
 
 @dataclass(frozen=True)
@@ -55,17 +56,30 @@ class SelectionOverlay(QGraphicsItem):
         self.set_rect(QRectF())
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return self._rect.adjusted(-2.0, -2.0, 2.0, 2.0)
+        return self._rect.adjusted(-5.0, -5.0, 5.0, 5.0)
 
     def paint(self, painter: QPainter, option, widget=None) -> None:  # noqa: N802
         if self._rect.isNull() or self._rect.width() <= 0 or self._rect.height() <= 0:
             return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self._rect, SELECTION_FILL)
-        pen = QPen(SELECTION_BORDER, 1.5)
+        pen = QPen(SELECTION_BORDER, 1.0)
         pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(self._rect)
+
+        # 四角控制点：和设计稿一致，暗示这里可以重新框选
+        handle = 3.5
+        painter.setBrush(SELECTION_HANDLE_BG)
+        painter.setPen(QPen(SELECTION_BORDER, 1.0))
+        for x, y in (
+            (self._rect.left(), self._rect.top()),
+            (self._rect.right(), self._rect.top()),
+            (self._rect.left(), self._rect.bottom()),
+            (self._rect.right(), self._rect.bottom()),
+        ):
+            painter.drawEllipse(QPointF(x, y), handle, handle)
 
 
 def clamp_point(rect: QRectF, point: QPointF) -> QPointF:

@@ -1,4 +1,4 @@
-"""视觉常量与控件样式：深色玻璃质感，克制、低打扰。"""
+"""视觉常量与控件样式：晨纸亮色、低打扰、阅读优先。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,9 @@ COLORS = {
     "bg_alt": "#FFFDF7",
     "bg_hover": "#EFE7D6",
     "bg_press": "#E7DDC8",
+    "surface": "#FFFDF7",
+    "bar": "#FFF8F4",
+    "group": "#F4EFE4",
     "border": "#E8DFCC",
     "border_strong": "#D6CBB4",
     "text": "#38312A",
@@ -32,6 +35,7 @@ COLORS = {
     "warn": "#8A6E22",
     "warm": "#A85F3C",
     "scroll": "#DCD2BE",
+    "marker": "#F2C94C",
 }
 
 # 卡片背景 95% 不透明，保持纸感又不影响阅读
@@ -240,11 +244,11 @@ QListWidget#Papers::item:selected {{
     background: transparent;
 }}
 QToolBar {{
-    background: {COLORS["bg_alt"]};
+    background: {COLORS["bar"]};
     border: none;
     border-bottom: 1px solid {COLORS["border"]};
-    spacing: 4px;
-    padding: 5px 10px;
+    spacing: 8px;
+    padding: 7px 14px;
 }}
 QToolBar QToolButton {{
     background: transparent;
@@ -274,25 +278,74 @@ QToolBar::separator {{
     background: {COLORS["border"]};
     margin: 4px 6px;
 }}
-QLineEdit#PageInput {{
-    background: {COLORS["bg"]};
-    border: 1px solid {COLORS["border"]};
+QFrame#Group {{
+    background: {COLORS["group"]};
+    border: none;
+    border-radius: 8px;
+}}
+QFrame#Group QToolButton {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
     border-radius: 6px;
+    color: {COLORS["text_dim"]};
+    font-size: 12px;
+    padding: 2px 8px;
+}}
+QFrame#Group QToolButton:hover {{
+    background: {COLORS["bg_hover"]};
+    color: {COLORS["text"]};
+}}
+QFrame#Group QToolButton:checked {{
+    background: {COLORS["surface"]};
+    border: 1px solid {COLORS["accent"]};
+    border-bottom: 2px solid {COLORS["accent"]};
+    color: {COLORS["accent"]};
+    font-weight: 600;
+}}
+QToolButton#Ghost {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    color: {COLORS["text_dim"]};
+    font-size: 12px;
+    padding: 4px 10px;
+}}
+QToolButton#Ghost:hover {{
+    background: {COLORS["bg_hover"]};
+    color: {COLORS["text"]};
+}}
+QToolButton#Ghost:checked {{
+    background: transparent;
+    color: {COLORS["accent"]};
+    font-weight: 600;
+}}
+QLineEdit#PageInput {{
+    background: transparent;
+    border: none;
+    border-radius: 5px;
     color: {COLORS["text"]};
     font-size: 12px;
-    padding: 3px 6px;
+    font-weight: 600;
+    padding: 2px 0;
     selection-background-color: {COLORS["accent"]};
 }}
 QLineEdit#PageInput:focus {{
+    background: {COLORS["surface"]};
     border: 1px solid {COLORS["accent"]};
 }}
 QComboBox#Zoom {{
-    background: {COLORS["bg"]};
-    border: 1px solid {COLORS["border"]};
-    border-radius: 6px;
+    background: transparent;
+    border: none;
+    border-radius: 5px;
     color: {COLORS["text"]};
     font-size: 12px;
-    padding: 3px 8px;
+    font-weight: 600;
+    padding: 2px 4px;
+}}
+QComboBox#Zoom::drop-down {{
+    width: 0px;
+    border: none;
 }}
 QComboBox#Zoom QLineEdit {{
     background: transparent;
@@ -300,12 +353,14 @@ QComboBox#Zoom QLineEdit {{
     padding: 0;
     color: {COLORS["text"]};
     font-size: 12px;
+    font-weight: 600;
 }}
 QStatusBar {{
-    background: {COLORS["bg_alt"]};
+    background: {COLORS["bar"]};
     border-top: 1px solid {COLORS["border"]};
     color: {COLORS["text_dim"]};
     font-size: 11px;
+    min-height: 27px;
 }}
 QStatusBar::item {{
     border: none;

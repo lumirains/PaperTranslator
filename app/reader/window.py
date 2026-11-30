@@ -10,16 +10,20 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QIntValidator, QKeySequence, QShortcut
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QIntValidator, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QComboBox,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
     QSizePolicy,
     QToolBar,
+    QToolButton,
     QWidget,
 )
 
@@ -78,7 +82,7 @@ class PageNumberEdit(QLineEdit):
         self._page = 1
         self._validator = QIntValidator(1, 9999, self)
         self.setObjectName("PageInput")
-        self.setFixedWidth(52)
+        self.setFixedSize(30, 26)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setValidator(self._validator)
         self.editingFinished.connect(self._on_finished)
@@ -174,7 +178,7 @@ class ReaderWindow(QMainWindow):
         self._load_notes()
         self._load_highlights()
         self.statusBar().showMessage(
-            "框选一段即可翻译 · Q 框选 / W 荧光笔（右键整笔擦除）· Ctrl+滚轮缩放 · 中键平移",
+            "框选一段即可翻译 · Q 框选翻译 / W 荧光笔（右键整笔擦除）· Ctrl+滚轮缩放 · 中键平移",
             8000,
         )
 
@@ -196,84 +200,123 @@ class ReaderWindow(QMainWindow):
         )
 
         toolbar = QToolBar("阅读", self)
+        toolbar.setObjectName("ReaderBar")
         toolbar.setMovable(False)
         toolbar.setFloatable(False)
-        toolbar.setIconSize(QSize(16, 16))
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        toolbar.setFixedHeight(50)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
 
-        act_prev = QAction("‹ 上一页", self)
-        act_prev.triggered.connect(lambda: self._step_page(-1))
-        toolbar.addAction(act_prev)
+        def add_group() -> tuple[QFrame, QHBoxLayout]:
+            frame = QFrame(toolbar)
+            frame.setObjectName("Group")
+            frame.setFixedHeight(32)
+            frame.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            layout = QHBoxLayout(frame)
+            layout.setContentsMargins(3, 3, 3, 3)
+            layout.setSpacing(0)
+            toolbar.addWidget(frame)
+            return frame, layout
 
-        self._page_input = PageNumberEdit(self)
+        # 页码组：[‹] [12] / 44 [›]
+        page_group, page_layout = add_group()
+        btn_prev = QToolButton(page_group)
+        btn_prev.setText("‹")
+        btn_prev.setFixedSize(24, 26)
+        btn_prev.setToolTip("上一页（PageUp）")
+        btn_prev.clicked.connect(lambda: self._step_page(-1))
+        page_layout.addWidget(btn_prev)
+
+        self._page_input = PageNumberEdit(page_group)
         self._page_input.submitted.connect(self._on_page_submitted)
-        toolbar.addWidget(self._page_input)
+        page_layout.addWidget(self._page_input)
 
-        self._total = QLabel("/ 0", self)
+        self._total = QLabel("/ 0", page_group)
         self._total.setObjectName("Meta")
-        toolbar.addWidget(self._total)
+        self._total.setContentsMargins(1, 0, 5, 0)
+        page_layout.addWidget(self._total)
 
-        act_next = QAction("下一页 ›", self)
-        act_next.triggered.connect(lambda: self._step_page(1))
-        toolbar.addAction(act_next)
+        btn_next = QToolButton(page_group)
+        btn_next.setText("›")
+        btn_next.setFixedSize(24, 26)
+        btn_next.setToolTip("下一页（PageDown）")
+        btn_next.clicked.connect(lambda: self._step_page(1))
+        page_layout.addWidget(btn_next)
 
-        toolbar.addSeparator()
+        # 缩放组：[−] [134%] [＋]
+        zoom_group, zoom_layout = add_group()
+        btn_out = QToolButton(zoom_group)
+        btn_out.setText("−")
+        btn_out.setFixedSize(24, 26)
+        btn_out.setToolTip("缩小（Ctrl+-）")
+        btn_out.clicked.connect(self._view.zoom_out)
+        zoom_layout.addWidget(btn_out)
 
-        act_fit = QAction("适合宽度", self)
-        act_fit.setCheckable(True)
-        act_fit.setToolTip("缩放到适配窗口宽度；窗口大小变化时自动跟随，直到手动缩放（Ctrl+0）")
-        act_fit.triggered.connect(self._view.fit_width)
-        toolbar.addAction(act_fit)
-        self._act_fit = act_fit
-
-        act_out = QAction("－", self)
-        act_out.triggered.connect(self._view.zoom_out)
-        toolbar.addAction(act_out)
-
-        self._zoom = NoWheelComboBox(self)
+        self._zoom = NoWheelComboBox(zoom_group)
         self._zoom.setObjectName("Zoom")
         self._zoom.setEditable(True)
         self._zoom.addItems(ZOOM_STEPS)
         self._zoom.setCurrentText("100%")
-        self._zoom.setFixedWidth(82)
+        self._zoom.setFixedSize(58, 26)
         self._zoom.currentTextChanged.connect(self._on_zoom_text)
-        toolbar.addWidget(self._zoom)
+        zoom_layout.addWidget(self._zoom)
 
-        act_in = QAction("＋", self)
-        act_in.triggered.connect(self._view.zoom_in)
-        toolbar.addAction(act_in)
+        btn_in = QToolButton(zoom_group)
+        btn_in.setText("＋")
+        btn_in.setFixedSize(24, 26)
+        btn_in.setToolTip("放大（Ctrl+=）")
+        btn_in.clicked.connect(self._view.zoom_in)
+        zoom_layout.addWidget(btn_in)
 
-        toolbar.addSeparator()
+        self._act_fit = QToolButton(self)
+        self._act_fit.setText("适合宽度")
+        self._act_fit.setObjectName("Ghost")
+        self._act_fit.setFixedHeight(26)
+        self._act_fit.setCheckable(True)
+        self._act_fit.setToolTip(
+            "缩放到适配窗口宽度；窗口大小变化时自动跟随，直到手动缩放（Ctrl+0）"
+        )
+        self._act_fit.clicked.connect(self._view.fit_width)
+        toolbar.addWidget(self._act_fit)
 
-        act_select = QAction("框选翻译", self)
-        act_select.setCheckable(True)
-        act_select.setChecked(True)
-        act_select.setToolTip("框选一段英文，识别后生成中文便签（快捷键 Q）")
-        act_select.triggered.connect(lambda: self._set_mode("select"))
-        toolbar.addAction(act_select)
-        self._act_select = act_select
+        # 模式组：[框选翻译] [荧光笔]
+        mode_group, mode_layout = add_group()
+        self._act_select = QToolButton(mode_group)
+        self._act_select.setText("框选翻译")
+        self._act_select.setCheckable(True)
+        self._act_select.setChecked(True)
+        self._act_select.setFixedHeight(26)
+        self._act_select.setMinimumWidth(76)
+        self._act_select.setToolTip("框选一段英文，识别后生成中文便签（快捷键 Q）")
+        self._act_select.clicked.connect(lambda: self._set_mode("select"))
+        mode_layout.addWidget(self._act_select)
 
-        act_highlight = QAction("荧光笔", self)
-        act_highlight.setCheckable(True)
-        act_highlight.setToolTip("左键按住勾画，右键按住整笔擦除（快捷键 W）")
-        act_highlight.triggered.connect(lambda: self._set_mode("highlight"))
-        toolbar.addAction(act_highlight)
-        self._act_highlight = act_highlight
+        self._act_highlight = QToolButton(mode_group)
+        self._act_highlight.setText("荧光笔")
+        self._act_highlight.setCheckable(True)
+        self._act_highlight.setFixedHeight(26)
+        self._act_highlight.setMinimumWidth(62)
+        self._act_highlight.setToolTip("左键按住勾画，右键按住整笔擦除（快捷键 W）")
+        self._act_highlight.clicked.connect(lambda: self._set_mode("highlight"))
+        mode_layout.addWidget(self._act_highlight)
 
-        self._mode_group = QActionGroup(self)
+        self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
-        self._mode_group.addAction(act_select)
-        self._mode_group.addAction(act_highlight)
+        self._mode_group.addButton(self._act_select)
+        self._mode_group.addButton(self._act_highlight)
 
         spacer = QWidget(self)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
 
-        act_abstract = QAction("摘要", self)
-        act_abstract.setToolTip("编辑论文摘要，翻译时注入提示词")
-        act_abstract.triggered.connect(self._edit_abstract)
-        toolbar.addAction(act_abstract)
+        btn_abstract = QToolButton(self)
+        btn_abstract.setText("摘要")
+        btn_abstract.setObjectName("Ghost")
+        btn_abstract.setToolTip("编辑论文摘要，翻译时注入提示词")
+        btn_abstract.clicked.connect(self._edit_abstract)
+        toolbar.addWidget(btn_abstract)
+
+        self.statusBar().setSizeGripEnabled(False)
 
         self._add_shortcut(QKeySequence("Ctrl+0"), self._view.fit_width)
         self._add_shortcut(QKeySequence("PgDown"), lambda: self._step_page(1))
