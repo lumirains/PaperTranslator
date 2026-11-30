@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QTransform
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
 
 from ..ui_theme import COLORS
@@ -22,12 +22,17 @@ log = logging.getLogger(__name__)
 
 VIEW_BG = QColor(COLORS["bg"])
 
+MODE_SELECT = "select"
+MODE_HIGHLIGHT = "highlight"
+
 
 class ReaderView(QGraphicsView):
     zoom_changed = Signal(float)  # 1.0 = 100%
     page_changed = Signal(int)  # 0 基
     render_failed = Signal(str)
     selection_finished = Signal(object)  # Selection
+    mode_changed = Signal(str)  # select / highlight
+    highlights_changed = Signal(int)  # 笔画增删后回传页码，调用方负责落盘
 
     MIN_SCALE = 0.25
     MAX_SCALE = 4.0
@@ -71,7 +76,15 @@ class ReaderView(QGraphicsView):
         self._sel_origin = QPointF()
         self._sel_overlay: SelectionOverlay | None = None
 
-        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._mode = MODE_SELECT
+        self._hl_color = "#F2C94C"
+        self._hl_width = 12.0
+        self._stroke_page: PageItem | None = None
+        self._erasing = False
+        self._erase_pages: set[int] = set()
+        self._pen_cursor = self._make_ring_cursor(filled=True)
+        self._eraser_cursor = self._make_ring_cursor(filled=False)
+        self._apply_cursor()
 
         self._update_timer = QTimer(self)
         self._update_timer.setSingleShot(True)
@@ -103,6 +116,54 @@ class ReaderView(QGraphicsView):
         if 0 <= index < len(self._items):
             return self._items[index]
         return None
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        """select = 框选翻译；highlight = 左键勾画、右键整笔擦除。"""
+        if mode not in (MODE_SELECT, MODE_HIGHLIGHT) or mode == self._mode:
+            return
+        self.cancel_current()
+        self._mode = mode
+        self._apply_cursor()
+        self.mode_changed.emit(mode)
+
+    def set_highlight_style(self, color: str, width: float) -> None:
+        self._hl_color = str(color or "").strip() or "#F2C94C"
+        self._hl_width = max(1.0, float(width))
+
+    def _make_ring_cursor(self, filled: bool) -> QCursor:
+        """荧光笔用的小圆点光标，橡皮用空心圆，一眼能分清当前在做什么。"""
+        size = 24
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        accent = QColor(COLORS["accent"])
+        if filled:
+            accent.setAlpha(200)
+            painter.setPen(QPen(QColor("#FFFDF7"), 1.2))
+            painter.setBrush(accent)
+            painter.drawEllipse(QRectF(8.0, 8.0, 8.0, 8.0))
+        else:
+            painter.setPen(QPen(accent, 1.6))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(3.5, 3.5, 17.0, 17.0))
+        painter.end()
+        return QCursor(pixmap, size // 2, size // 2)
+
+    def _apply_cursor(self) -> None:
+        if self._panning:
+            cursor = Qt.CursorShape.ClosedHandCursor
+        elif self._erasing:
+            cursor = self._eraser_cursor
+        elif self._mode == MODE_HIGHLIGHT:
+            cursor = self._pen_cursor
+        else:
+            cursor = Qt.CursorShape.CrossCursor
+        self.viewport().setCursor(cursor)
 
     def open_document(
         self,
@@ -156,6 +217,9 @@ class ReaderView(QGraphicsView):
         self._selecting = False
         self._sel_page = None
         self._sel_overlay = None
+        self._stroke_page = None
+        self._erasing = False
+        self._erase_pages.clear()
         if self._renderer is not None:
             self._renderer.shutdown()
             self._renderer.deleteLater()
@@ -480,6 +544,78 @@ class ReaderView(QGraphicsView):
         self._sel_page = None
         self.clear_selection()
 
+    # ---------------------------------------------------------- 荧光笔
+    def _local_point(self, page: PageItem, scene_pos: QPointF) -> QPointF:
+        return QPointF(
+            min(max(scene_pos.x() - page.pos().x(), 0.0), page.page_width),
+            min(max(scene_pos.y() - page.pos().y(), 0.0), page.page_height),
+        )
+
+    def _begin_stroke(self, page: PageItem, scene_pos: QPointF) -> None:
+        self._stop_scroll()
+        self._scene.clearSelection()  # 落笔时顺便取消便签选中
+        self._stroke_page = page
+        page.highlights.begin_stroke(
+            self._local_point(page, scene_pos), self._hl_color, self._hl_width
+        )
+
+    def _extend_stroke(self, scene_pos: QPointF) -> None:
+        page = self._stroke_page
+        if page is None:
+            return
+        page.highlights.extend_stroke(self._local_point(page, scene_pos))
+
+    def _finish_stroke(self) -> None:
+        page = self._stroke_page
+        self._stroke_page = None
+        if page is None:
+            return
+        page.highlights.finish_stroke()
+        self.highlights_changed.emit(page.page_index)
+
+    def _cancel_stroke(self) -> None:
+        page = self._stroke_page
+        self._stroke_page = None
+        if page is not None:
+            page.highlights.cancel_stroke()
+
+    def _begin_erase(self, page: PageItem, scene_pos: QPointF) -> None:
+        self._erasing = True
+        self._apply_cursor()
+        self._erase_at(page, scene_pos)
+
+    def _erase_at(self, page: PageItem, scene_pos: QPointF) -> bool:
+        """命中即整笔删除；同一位置可能叠了多笔，循环删到不再命中。"""
+        local = self._local_point(page, scene_pos)
+        # 缩放越小，屏幕上的命中范围相对越大，否则 25% 时根本点不中
+        radius = max(3.0, 8.0 / max(0.25, self.scale_factor()))
+        removed = False
+        while page.highlights.erase_at(local, radius):
+            removed = True
+        if removed:
+            self._erase_pages.add(page.page_index)
+        return removed
+
+    def _end_erase(self) -> None:
+        pages = sorted(self._erase_pages)
+        self._erase_pages.clear()
+        self._erasing = False
+        self._apply_cursor()
+        for index in pages:
+            self.highlights_changed.emit(index)
+
+    def cancel_current(self) -> None:
+        """Ctrl+Z：取消正在画的笔画 / 正在擦的动作 / 正在拖的框选。"""
+        if self._stroke_page is not None:
+            self._cancel_stroke()
+        if self._erasing:
+            self._end_erase()
+        if self._selecting:
+            self._selecting = False
+            self._sel_page = None
+            self.clear_selection()
+        self._apply_cursor()
+
     # ---------------------------------------------------------- 事件
     def wheelEvent(self, event) -> None:  # noqa: N802
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -503,12 +639,33 @@ class ReaderView(QGraphicsView):
             self._stop_scroll()
             self._panning = True
             self._pan_origin = event.position().toPoint()
-            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._apply_cursor()
             event.accept()
             return
 
+        view_pos = event.position().toPoint()
+
+        if self._mode == MODE_HIGHLIGHT:
+            if self._is_note(self.itemAt(view_pos)):
+                super().mousePressEvent(event)  # 便签照常拖拽 / 右键菜单
+                return
+            scene_pos = self.mapToScene(view_pos)
+            page = self._page_at(scene_pos)
+            if page is None:
+                super().mousePressEvent(event)
+                return
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._begin_stroke(page, scene_pos)
+                event.accept()
+                return
+            if event.button() == Qt.MouseButton.RightButton:
+                self._begin_erase(page, scene_pos)
+                event.accept()
+                return
+            super().mousePressEvent(event)
+            return
+
         if event.button() == Qt.MouseButton.LeftButton:
-            view_pos = event.position().toPoint()
             if not self._is_note(self.itemAt(view_pos)):
                 scene_pos = self.mapToScene(view_pos)
                 page = self._page_at(scene_pos)
@@ -519,6 +676,17 @@ class ReaderView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._stroke_page is not None:
+            self._extend_stroke(self.mapToScene(event.position().toPoint()))
+            event.accept()
+            return
+        if self._erasing:
+            scene_pos = self.mapToScene(event.position().toPoint())
+            page = self._page_at(scene_pos)
+            if page is not None:
+                self._erase_at(page, scene_pos)
+            event.accept()
+            return
         if self._selecting:
             self._update_selection(self.mapToScene(event.position().toPoint()))
             event.accept()
@@ -536,6 +704,15 @@ class ReaderView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._stroke_page is not None:
+            self._extend_stroke(self.mapToScene(event.position().toPoint()))
+            self._finish_stroke()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton and self._erasing:
+            self._end_erase()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._selecting:
             self._update_selection(self.mapToScene(event.position().toPoint()))
             self._finish_selection()
@@ -543,14 +720,18 @@ class ReaderView(QGraphicsView):
             return
         if event.button() == Qt.MouseButton.MiddleButton and self._panning:
             self._panning = False
-            self.viewport().unsetCursor()
+            self._apply_cursor()
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Escape and self._selecting:
-            self.cancel_selection()
+        if (
+            event.key() == Qt.Key.Key_Z
+            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            and (self._selecting or self._stroke_page is not None or self._erasing)
+        ):
+            self.cancel_current()
             event.accept()
             return
         super().keyPressEvent(event)

@@ -16,6 +16,8 @@ from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject
 
+from .highlight_item import HighlightLayer
+
 log = logging.getLogger(__name__)
 
 PAGE_BG = QColor("#FFFFFF")
@@ -259,6 +261,7 @@ class PageItem(QGraphicsObject):
         self._render_scale = 0.0
         self._request_id = -1
         self._message = ""
+        self._highlights: HighlightLayer | None = None
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setZValue(0.0)
 
@@ -338,6 +341,17 @@ class PageItem(QGraphicsObject):
     @property
     def has_bitmap(self) -> bool:
         return self._pixmap is not None
+
+    @property
+    def highlights(self) -> HighlightLayer:
+        """荧光笔图层，首次访问时创建（提高的前景/文本层），不参与页面渲染队列。"""
+        if self._highlights is None:
+            self._highlights = HighlightLayer(self)
+        return self._highlights
+
+    @property
+    def highlights_or_none(self) -> HighlightLayer | None:
+        return self._highlights
 
     @property
     def render_scale(self) -> float:

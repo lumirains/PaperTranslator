@@ -27,7 +27,9 @@
     "note_font_size": 9,
     "note_line_height": 1.8,
     "note_rule_gap": 3,
-    "note_rule_color": "#DCDCDC"
+    "note_rule_color": "#DCDCDC",
+    "highlight_width": 12,
+    "highlight_color": "#F2C94C"
   },
   "proxy": "",
   "log_level": "INFO"

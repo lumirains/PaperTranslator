@@ -258,6 +258,11 @@ QToolBar QToolButton:hover {{
     background: {COLORS["bg_hover"]};
     color: {COLORS["text"]};
 }}
+QToolBar QToolButton:checked {{
+    background: rgba(169, 112, 31, 0.14);
+    color: {COLORS["accent"]};
+    font-weight: 600;
+}}
 QToolBar QToolButton:pressed {{
     background: {COLORS["bg_press"]};
 }}

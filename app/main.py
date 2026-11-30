@@ -9,7 +9,13 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog
 
-from .config import AppConfig, load_config, resolve_api_key, save_config
+from .config import (
+    AppConfig,
+    load_config,
+    provider_needs_key,
+    resolve_api_key,
+    save_config,
+)
 from .home import HomeWindow
 from .logging_setup import install_excepthook
 from .ocr_engine import STATUS_ERROR, OcrEngine
@@ -62,6 +68,8 @@ class AppController(QObject):
         if not CONFIG_PATH.exists():
             return True
         if self._cfg.llm.provider == "mock":
+            return False
+        if not provider_needs_key(self._cfg.llm.provider):
             return False
         key, _source = resolve_api_key(self._cfg.llm.resolved())
         return not key

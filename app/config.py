@@ -17,6 +17,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .paths import APP_DIR, CONFIG_PATH
 
@@ -64,7 +65,14 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "base_url": "http://127.0.0.1:11434/v1",
         "model": "qwen2.5:7b",
         "env_key": "",
-        "hint": "完全离线；API Key 随便填一个非空值即可",
+        "hint": "完全离线；API Key 可以留空，程序内部填占位值",
+    },
+    "lmstudio": {
+        "label": "本地 LM Studio",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model": "",
+        "env_key": "",
+        "hint": "先在 LM Studio 里加载模型并打开 Local Server；模型名照抄加载的那一个，API Key 可留空",
     },
     "mock": {
         "label": "模拟（离线自检用）",
@@ -81,6 +89,22 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "hint": "任何兼容 /chat/completions 的地址",
     },
 }
+
+# 本地服务不校验 API Key；OpenAI SDK 要求非空，内部填占位值
+LOCAL_PROVIDERS = ("ollama", "lmstudio")
+
+
+def provider_needs_key(provider: str) -> bool:
+    return provider not in LOCAL_PROVIDERS
+
+
+def is_loopback_url(url: str) -> bool:
+    """判断接口地址是否指向本机，本机请求不能走 HTTP 代理。"""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}
 
 
 @dataclass
@@ -138,6 +162,8 @@ class UIConfig:
     note_line_height: float = 1.8
     note_rule_gap: float = 3.0  # 行线离文字底部的距离
     note_rule_color: str = "#DCDCDC"
+    highlight_width: float = 12.0  # 荧光笔笔画粗细（页面 pt）
+    highlight_color: str = "#F2C94C"
 
 
 @dataclass
@@ -195,6 +221,9 @@ def parse_config(raw: dict | None) -> AppConfig:
     cfg.ui.note_font_size = max(6.0, min(24.0, _as_float(cfg.ui.note_font_size, 9.0)))
     cfg.ui.note_line_height = max(1.0, min(3.0, _as_float(cfg.ui.note_line_height, 1.8)))
     cfg.ui.note_rule_gap = max(1.0, min(16.0, _as_float(cfg.ui.note_rule_gap, 3.0)))
+    cfg.ui.highlight_width = max(2.0, min(48.0, _as_float(cfg.ui.highlight_width, 12.0)))
+    if not _is_hex_color(cfg.ui.highlight_color):
+        cfg.ui.highlight_color = "#F2C94C"
 
     # 旧配置升级：save_config 会把当时的默认值写死进文件，这里按旧默认值做一次性迁移
     ui_raw = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
@@ -223,6 +252,13 @@ def _as_float(value: object, fallback: float) -> float:
         return float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return fallback
+
+
+def _is_hex_color(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return len(text) == 7 and text.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in text[1:])
 
 
 def load_config(path: Path | None = None) -> AppConfig:

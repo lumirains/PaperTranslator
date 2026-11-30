@@ -11,8 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
-from PySide6.QtGui import QIntValidator
+from PySide6.QtGui import QAction, QActionGroup, QIntValidator, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import AppConfig
+from ..highlights import HighlightStore, Stroke
 from ..notes import Note, NoteStore, load_meta, new_note_id, save_meta
 from ..ocr_engine import STATUS_ERROR, STATUS_LOADING, OcrEngine, flatten_text
 from ..translator import TranslationService
@@ -138,6 +138,7 @@ class ReaderWindow(QMainWindow):
         self._cfg = cfg
         self._ocr = ocr
         self._store = NoteStore(self._path)
+        self._highlight_store = HighlightStore(self._path)
         self._jobs: dict[int, _Job] = {}
         self._ocr_jobs: dict[int, int] = {}
         self._job_seq = 0
@@ -171,8 +172,10 @@ class ReaderWindow(QMainWindow):
         self.setWindowTitle(f"{self._path.name} — PaperTranslator")
         self._sync_page(0)
         self._load_notes()
+        self._load_highlights()
         self.statusBar().showMessage(
-            "拖拽框选一段即可翻译 · Ctrl+滚轮缩放 · Ctrl+0 适合宽度 · 中键拖拽平移", 8000
+            "框选一段即可翻译 · Q 框选 / W 荧光笔（右键整笔擦除）· Ctrl+滚轮缩放 · 中键平移",
+            8000,
         )
 
     # ---------------------------------------------------------- 构建
@@ -186,6 +189,11 @@ class ReaderWindow(QMainWindow):
         self._view.page_changed.connect(self._on_page_changed)
         self._view.render_failed.connect(self._on_render_failed)
         self._view.selection_finished.connect(self._on_selection)
+        self._view.mode_changed.connect(self._on_mode_changed)
+        self._view.highlights_changed.connect(self._on_highlights_changed)
+        self._view.set_highlight_style(
+            self._cfg.ui.highlight_color, self._cfg.ui.highlight_width
+        )
 
         toolbar = QToolBar("阅读", self)
         toolbar.setMovable(False)
@@ -213,8 +221,11 @@ class ReaderWindow(QMainWindow):
         toolbar.addSeparator()
 
         act_fit = QAction("适合宽度", self)
+        act_fit.setCheckable(True)
+        act_fit.setToolTip("缩放到适配窗口宽度；窗口大小变化时自动跟随，直到手动缩放（Ctrl+0）")
         act_fit.triggered.connect(self._view.fit_width)
         toolbar.addAction(act_fit)
+        self._act_fit = act_fit
 
         act_out = QAction("－", self)
         act_out.triggered.connect(self._view.zoom_out)
@@ -232,6 +243,28 @@ class ReaderWindow(QMainWindow):
         act_in = QAction("＋", self)
         act_in.triggered.connect(self._view.zoom_in)
         toolbar.addAction(act_in)
+
+        toolbar.addSeparator()
+
+        act_select = QAction("框选翻译", self)
+        act_select.setCheckable(True)
+        act_select.setChecked(True)
+        act_select.setToolTip("框选一段英文，识别后生成中文便签（快捷键 Q）")
+        act_select.triggered.connect(lambda: self._set_mode("select"))
+        toolbar.addAction(act_select)
+        self._act_select = act_select
+
+        act_highlight = QAction("荧光笔", self)
+        act_highlight.setCheckable(True)
+        act_highlight.setToolTip("左键按住勾画，右键按住整笔擦除（快捷键 W）")
+        act_highlight.triggered.connect(lambda: self._set_mode("highlight"))
+        toolbar.addAction(act_highlight)
+        self._act_highlight = act_highlight
+
+        self._mode_group = QActionGroup(self)
+        self._mode_group.setExclusive(True)
+        self._mode_group.addAction(act_select)
+        self._mode_group.addAction(act_highlight)
 
         spacer = QWidget(self)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -252,7 +285,9 @@ class ReaderWindow(QMainWindow):
         )
         self._add_shortcut(QKeySequence("Ctrl+="), self._view.zoom_in)
         self._add_shortcut(QKeySequence("Ctrl+-"), self._view.zoom_out)
-        self._add_shortcut(QKeySequence("Esc"), self._view.cancel_selection)
+        self._add_shortcut(QKeySequence("Ctrl+Z"), self._view.cancel_current)
+        self._add_shortcut(QKeySequence("W"), self._toggle_highlighter)
+        self._add_shortcut(QKeySequence("Q"), lambda: self._set_mode("select"))
 
         # 页面顶部浮一条提示，2 秒后自动消失
         self._toast_label = QLabel(self._view.viewport())
@@ -282,6 +317,7 @@ class ReaderWindow(QMainWindow):
     def apply_config(self, cfg: AppConfig) -> None:
         self._cfg = cfg
         self._view.set_render_dpi(float(cfg.reader.render_dpi))
+        self._view.set_highlight_style(cfg.ui.highlight_color, cfg.ui.highlight_width)
         if self._view.is_fit_width:
             self._view.fit_width()
 
@@ -300,6 +336,8 @@ class ReaderWindow(QMainWindow):
         self._syncing = True
         self._zoom.setCurrentText(f"{int(round(scale * 100))}%")
         self._syncing = False
+        # 自适应模式的状态指示：处于「适合宽度」时按钮呈按下态，手动缩放后弹起
+        self._act_fit.setChecked(self._view.is_fit_width)
 
     def _on_zoom_text(self, text: str) -> None:
         if self._syncing:
@@ -314,6 +352,27 @@ class ReaderWindow(QMainWindow):
 
     def _on_render_failed(self, message: str) -> None:
         self.statusBar().showMessage(message, 5000)
+
+    # ---------------------------------------------------------- 模式
+    def _set_mode(self, mode: str) -> None:
+        self._view.set_mode(mode)
+        self._sync_mode_actions(mode)
+
+    def _toggle_highlighter(self) -> None:
+        self._set_mode("select" if self._view.mode == "highlight" else "highlight")
+
+    def _on_mode_changed(self, mode: str) -> None:
+        self._sync_mode_actions(mode)
+        if mode == "highlight":
+            self.statusBar().showMessage(
+                "荧光笔：左键勾画，右键按住整笔擦除（Ctrl+Z 取消当前笔画）", 3000
+            )
+        else:
+            self.statusBar().showMessage("框选翻译：拖出一个矩形，松手开始识别", 3000)
+
+    def _sync_mode_actions(self, mode: str) -> None:
+        self._act_select.setChecked(mode == "select")
+        self._act_highlight.setChecked(mode == "highlight")
 
     def _step_page(self, delta: int) -> None:
         target = self._view.current_page() + delta
@@ -642,6 +701,39 @@ class ReaderWindow(QMainWindow):
             self._wire_note_item(item)
             self._notes.append(item)
             self._saved_ids.add(note.id)
+
+    # ---------------------------------------------------------- 荧光笔
+    def _load_highlights(self) -> None:
+        try:
+            strokes = self._highlight_store.load()
+        except Exception:
+            log.warning("读取荧光笔失败", exc_info=True)
+            return
+
+        for stroke in strokes:
+            page = self._view.page_item(stroke.page)
+            if page is None:
+                continue
+            page.highlights.add_stroke(stroke)
+
+    def _on_highlights_changed(self, _page_index: int) -> None:
+        self._save_highlights()
+
+    def _save_highlights(self) -> None:
+        strokes: list[Stroke] = []
+        for index in range(self._view.page_count):
+            page = self._view.page_item(index)
+            if page is None:
+                continue
+            layer = page.highlights_or_none
+            if layer is not None:
+                strokes.extend(layer.strokes())
+
+        try:
+            self._highlight_store.save(strokes)
+        except Exception:
+            log.warning("保存荧光笔失败", exc_info=True)
+            self._toast("荧光笔保存失败，请检查论文目录是否可写")
 
     # ---------------------------------------------------------- 提示
     def _toast(self, message: str, ms: int = 2200) -> None:

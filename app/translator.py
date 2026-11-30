@@ -15,10 +15,12 @@ from typing import Protocol, runtime_checkable
 from PySide6.QtCore import QObject, QThread, Signal
 
 from .config import (
+    LOCAL_PROVIDERS,
+    PROVIDER_PRESETS,
     AppConfig,
     LLMConfig,
-    PROVIDER_PRESETS,
     build_system_prompt,
+    is_loopback_url,
     resolve_api_key,
     resolve_proxy,
 )
@@ -91,13 +93,28 @@ class MockProvider:
         )
 
 
+# ---------------------------------------------------------------- 代理
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "host.docker.internal")
+
+
+def _append_no_proxy() -> None:
+    """把本机地址写进 NO_PROXY，避免 SDK 从环境变量里捡到代理。"""
+    import os
+
+    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    for host in _LOCAL_HOSTS:
+        if host not in no_proxy:
+            no_proxy = f"{no_proxy},{host}".strip(",")
+    os.environ["NO_PROXY"] = no_proxy
+    os.environ["no_proxy"] = no_proxy
+
+
 class OpenAICompatProvider:
     """任何兼容 /chat/completions 的服务。"""
 
     def __init__(self, cfg: LLMConfig, proxy: str = "") -> None:
         self.name = cfg.provider
         self._cfg = cfg
-        self._proxy = proxy
 
         resolved = cfg.resolved()
         self._base_url = resolved.base_url.strip()
@@ -107,18 +124,28 @@ class OpenAICompatProvider:
         self._max_retries = max(0, int(resolved.max_retries))
         self._stream_internal = bool(resolved.stream_internal)
 
+        # Clash 之类的系统代理会把 127.0.0.1 也劫走，本地模型会报连接失败
+        self._proxy = proxy
+        if is_loopback_url(self._base_url):
+            _append_no_proxy()  # 环境里原本就有 HTTPS_PROXY 时也要让本机直连
+            if proxy:
+                self._proxy = ""
+                log.info("本地服务不使用代理：%s", self._base_url)
+
         if not self._base_url:
             raise ProviderError("尚未填写接口地址，请到设置里选择服务或填写 base_url", False)
         if not self._model:
             raise ProviderError("尚未填写模型名，请到设置里补全", False)
 
         key, source = resolve_api_key(resolved)
+        if not key and resolved.provider in LOCAL_PROVIDERS:
+            # 本地服务不校验 Key，但 OpenAI SDK 不允许空串
+            key = "local"
+            source = "local"
         if not key:
             env_name = PROVIDER_PRESETS.get(resolved.provider, {}).get("env_key", "")
             hint = f"（也可设置环境变量 {env_name}）" if env_name else ""
             raise ProviderError(f"尚未配置 API Key{hint}", False)
-        if resolved.provider == "ollama" and not key:
-            key = "ollama"
         log.info("翻译服务：%s，模型：%s，Key 来源：%s", self._base_url, self._model, source)
 
         self._client = self._build_client(key)
@@ -133,10 +160,12 @@ class OpenAICompatProvider:
 
         from openai import OpenAI
 
-        if self._proxy:
-            os.environ["HTTPS_PROXY"] = self._proxy
-            os.environ["HTTP_PROXY"] = self._proxy
-            log.info("翻译请求走代理：%s", self._proxy)
+        proxy = self._proxy
+        if proxy:
+            os.environ["HTTPS_PROXY"] = proxy
+            os.environ["HTTP_PROXY"] = proxy
+            _append_no_proxy()
+            log.info("翻译请求走代理：%s", proxy)
 
         return OpenAI(
             api_key=key,
@@ -271,8 +300,6 @@ def with_abstract(cfg: AppConfig, abstract: str) -> AppConfig:
 def build_provider(cfg: AppConfig) -> LLMProvider:
     llm = cfg.llm.resolved()
     if llm.provider == "mock":
-        return MockProvider()
-    if not llm.base_url and llm.provider == "mock":
         return MockProvider()
     return OpenAICompatProvider(cfg.llm, proxy=resolve_proxy(cfg))
 

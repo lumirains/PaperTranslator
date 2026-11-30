@@ -1,7 +1,9 @@
-"""阅读器核心离屏冒烟（P0 + P1）。
+"""阅读器、便签、荧光笔与本地服务的离屏冒烟。
 
 覆盖：PDF 页尺寸读取、位图渲染、适合宽度、缩放上下限、翻页与页面虚拟化、
-绘制不抛异常（QPainter 导入）、阅读位置记忆、sidecar 数据读写、论文库扫描。
+绘制不抛异常（QPainter 导入）、阅读位置记忆、sidecar 数据读写、论文库扫描、
+框选局部渲染、OCR + Mock 翻译、失败便签与重试、便签几何/落盘、
+荧光笔勾画/整笔擦除/重开恢复、本地服务空 Key 与 localhost 跳过代理。
 
 用法：
     set QT_QPA_PLATFORM=offscreen && python scripts/reader_smoke.py
@@ -587,6 +589,161 @@ def main() -> int:
         reopened.close()
         app.processEvents()
         ocr.shutdown()
+
+        print("17) 荧光笔")
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QMouseEvent
+
+        from app.highlights import HighlightStore
+
+        hl_cfg = SmokeConfig()
+        hl_cfg.llm.provider = "mock"
+        hl_cfg.ocr.gpu = "off"
+        hl_window = SmokeReader(pdf, hl_cfg)
+        hl_window.resize(900, 700)
+        hl_window.show()
+        pump(app, 1.0)
+
+        hl_view = hl_window._view
+        hl_view.set_mode("highlight")
+        check(
+            "模式切到荧光笔",
+            hl_view.mode == "highlight" and hl_window._act_highlight.isChecked(),
+        )
+
+        page0 = hl_view.page_item(0)
+        layer = page0.highlights
+        start = page0.pos() + QPointF(80.0, 200.0)
+        hl_view._begin_stroke(page0, start)
+        for step in range(1, 6):
+            hl_view._extend_stroke(start + QPointF(step * 24.0, step * 5.0))
+        hl_view._finish_stroke()
+        check(
+            "左键画出一笔",
+            layer.count == 1 and len(layer.strokes()[0].points) >= 5,
+            f"{layer.count} 笔 / {len(layer.strokes()[0].points)} 个点",
+        )
+
+        shot = QImage(300, 400, QImage.Format.Format_ARGB32)
+        shot.fill(0)
+        painter = QPainter(shot)
+        hl_window._view.scene().render(
+            painter, QRectF(shot.rect()), page0.sceneBoundingRect()
+        )
+        painter.end()
+        amber = sum(
+            1
+            for x in range(0, 300, 3)
+            for y in range(0, 400, 3)
+            if shot.pixelColor(x, y).red() - shot.pixelColor(x, y).blue() > 30
+            and shot.pixelColor(x, y).green() - shot.pixelColor(x, y).blue() > 20
+        )
+        check("荧光笔颜色真的画在页面上", amber > 5, f"{amber} 个采样点偏暖")
+        stored_hl = HighlightStore(pdf).load()
+        check(
+            "笔画写入 highlights.json",
+            len(stored_hl) == 1 and stored_hl[0].page == 0,
+            f"{len(stored_hl)} 笔",
+        )
+
+        press_pos = hl_view.mapFromScene(page0.pos() + QPointF(120.0, 330.0))
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(press_pos),
+            QPointF(press_pos),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        hl_view.mousePressEvent(press)
+        check(
+            "荧光笔模式下左键进入画线",
+            hl_view._stroke_page is page0 and not hl_view._selecting,
+        )
+        release = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(press_pos),
+            QPointF(press_pos),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        hl_view.mouseReleaseEvent(release)
+        check(
+            "松手结束笔画并落盘",
+            layer.count == 2 and len(HighlightStore(pdf).load()) == 2,
+            f"{layer.count} 笔",
+        )
+
+        hl_view._begin_erase(page0, page0.pos() + QPointF(90.0, 205.0))
+        hl_view._end_erase()
+        check(
+            "右键整笔擦除",
+            layer.count == 1 and len(HighlightStore(pdf).load()) == 1,
+            f"{layer.count} 笔",
+        )
+
+        hl_window.close()
+        app.processEvents()
+        reopened_hl = SmokeReader(pdf, hl_cfg)
+        reopened_hl.show()
+        pump(app, 1.0)
+        layer2 = reopened_hl._view.page_item(0).highlights_or_none
+        check(
+            "重开论文后荧光笔还在",
+            layer2 is not None and layer2.count == 1,
+            f"{0 if layer2 is None else layer2.count} 笔",
+        )
+        reopened_hl.close()
+        app.processEvents()
+
+        print("18) 本地部署与代理")
+        from app.config import is_loopback_url, provider_needs_key
+        from app.translator import build_provider
+
+        check(
+            "本机地址识别",
+            is_loopback_url("http://127.0.0.1:1234/v1")
+            and is_loopback_url("http://localhost:11434/v1"),
+        )
+        check(
+            "本地服务不要求 Key",
+            not provider_needs_key("ollama") and not provider_needs_key("lmstudio"),
+        )
+
+        local_cfg = SmokeConfig()
+        local_cfg.llm.provider = "ollama"
+        local_cfg.llm.api_key = ""
+        local_cfg.llm.model = "qwen2.5:7b"
+        local_cfg.llm.base_url = ""
+        provider = build_provider(local_cfg)
+        check("Ollama 空 Key 能构建", provider is not None)
+        provider.close()
+
+        local_cfg.proxy = "http://127.0.0.1:7897"
+        local_cfg.llm.provider = "lmstudio"
+        local_cfg.llm.base_url = "http://127.0.0.1:1234/v1"
+        local_cfg.llm.model = "qwen2.5-7b-instruct"
+        provider = build_provider(local_cfg)
+        check(
+            "本地服务自动跳过代理",
+            getattr(provider, "_proxy", "?") == "",
+            getattr(provider, "_proxy", "?"),
+        )
+        provider.close()
+
+        remote_cfg = SmokeConfig()
+        remote_cfg.llm.provider = "deepseek"
+        remote_cfg.llm.api_key = "x"
+        remote_cfg.llm.model = "deepseek-chat"
+        remote_cfg.proxy = "http://127.0.0.1:7897"
+        provider = build_provider(remote_cfg)
+        check(
+            "远程服务仍然使用代理",
+            getattr(provider, "_proxy", "") == "http://127.0.0.1:7897",
+            getattr(provider, "_proxy", ""),
+        )
+        provider.close()
 
         view.close()
         app.processEvents()

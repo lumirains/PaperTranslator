@@ -19,7 +19,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .config import PROVIDER_PRESETS, AppConfig, save_config
+from .config import (
+    PROVIDER_PRESETS,
+    AppConfig,
+    provider_needs_key,
+    save_config,
+)
 from .translator import TranslationService
 from .ui_theme import apply_shadow
 
@@ -202,6 +207,8 @@ class SettingsDialog(QDialog):
 
     def _apply_enabled_state(self, key: str) -> None:
         is_mock = key == "mock"
+        local = not provider_needs_key(key)
+        self._api_key.setPlaceholderText("本地服务可留空" if local else "sk-…")
         for widget in (self._base_url, self._api_key, self._model, self._btn_test):
             widget.setEnabled(not is_mock)
 
@@ -231,7 +238,7 @@ class SettingsDialog(QDialog):
             if not cfg.llm.model:
                 self._show_error("请填写模型名")
                 return None
-            if not cfg.llm.api_key and provider != "ollama":
+            if not cfg.llm.api_key and provider_needs_key(provider):
                 self._show_error("请填写 API Key")
                 return None
         return cfg
