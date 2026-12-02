@@ -1,4 +1,4 @@
-"""视觉常量与控件样式：晨纸亮色、低打扰、阅读优先。"""
+﻿"""视觉常量与控件样式：晨纸亮色、低打扰、阅读优先。"""
 
 from __future__ import annotations
 
@@ -366,6 +366,112 @@ QStatusBar::item {{
     border: none;
 }}
 """
+
+
+# 主界面（论文库）样式：顶栏 / 筛选胶囊 / 空状态 / 拖放提示 / 页脚。
+HOME_QSS = f"""
+QFrame#HomeHeader {{
+    background: {COLORS["bar"]};
+    border: none;
+    border-bottom: 1px solid {COLORS["border"]};
+}}
+QLabel#HomeBrand {{
+    color: {COLORS["text"]};
+    font-size: 15px;
+    font-weight: 700;
+}}
+QLabel#HomeTagline {{
+    color: {COLORS["text_faint"]};
+    font-size: 11px;
+}}
+QLineEdit#HomeSearch {{
+    background: {COLORS["surface"]};
+    border: 1px solid {COLORS["border"]};
+    border-radius: 8px;
+    color: {COLORS["text"]};
+    font-size: 12px;
+    padding: 5px 10px;
+    selection-background-color: {COLORS["accent"]};
+}}
+QLineEdit#HomeSearch:focus {{
+    border: 1px solid {COLORS["accent"]};
+}}
+QPushButton#FilterPill {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 11px;
+    color: {COLORS["text_dim"]};
+    font-size: 12px;
+    padding: 4px 14px;
+}}
+QPushButton#FilterPill:hover {{
+    background: {COLORS["bg_hover"]};
+    color: {COLORS["text"]};
+}}
+QPushButton#FilterPill:checked {{
+    background: {COLORS["surface"]};
+    border: 1px solid {COLORS["accent"]};
+    color: {COLORS["accent"]};
+    font-weight: 600;
+}}
+QLabel#HomeCount {{
+    color: {COLORS["text_dim"]};
+    font-size: 11px;
+}}
+QFrame#EmptyCard {{
+    background: {COLORS["surface"]};
+    border: 1.5px dashed {COLORS["border_strong"]};
+    border-radius: 14px;
+}}
+QLabel#EmptyTitle {{
+    color: {COLORS["text"]};
+    font-size: 15px;
+    font-weight: 600;
+}}
+QLabel#EmptyHint {{
+    color: {COLORS["text_dim"]};
+    font-size: 12px;
+}}
+QPushButton#Secondary {{
+    background: {COLORS["surface"]};
+    border: 1px solid {COLORS["border_strong"]};
+    border-radius: 8px;
+    color: {COLORS["text"]};
+    font-size: 13px;
+    padding: 6px 16px;
+}}
+QPushButton#Secondary:hover {{
+    background: {COLORS["bg_hover"]};
+}}
+QFrame#DropBanner {{
+    background: rgba(169, 112, 31, 0.08);
+    border: 1.5px dashed {COLORS["accent"]};
+    border-radius: 10px;
+}}
+QLabel#DropText {{
+    color: {COLORS["accent"]};
+    font-size: 12px;
+    font-weight: 600;
+}}
+QFrame#HomeFooter {{
+    background: {COLORS["bar"]};
+    border: none;
+    border-top: 1px solid {COLORS["border"]};
+}}
+QPushButton#FooterLink {{
+    background: transparent;
+    border: none;
+    color: {COLORS["text_dim"]};
+    font-size: 11px;
+    padding: 2px 4px;
+    text-align: left;
+}}
+QPushButton#FooterLink:hover {{
+    color: {COLORS["accent"]};
+}}
+"""
+
+WINDOW_QSS += HOME_QSS
 
 
 def apply_shadow(widget: QWidget, blur: int = 28, dy: int = 6, alpha: int = 150) -> None:

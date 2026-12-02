@@ -219,6 +219,30 @@ def main() -> int:
         app.processEvents()
         check("主界面列出论文", home._list.count() == 1, f"{home._list.count()} 项")
 
+        print("10b) 主界面搜索与筛选")
+        check("初始显示列表", not home._list.isHidden() and home._empty.isHidden())
+        home._search.setText("zzz-no-match")
+        app.processEvents()
+        check("搜索无匹配显示空状态", home._list.count() == 0 and not home._empty.isHidden())
+        check("无匹配时出现清除筛选", not home._empty_clear.isHidden() and home._empty_open.isHidden())
+        home._clear_filters()
+        app.processEvents()
+        check("清除筛选恢复列表", home._list.count() == 1)
+        home._search.setText("PAPER")
+        check("搜索不区分大小写", home._list.count() == 1)
+        home._search.clear()
+        home._pill_noted.click()
+        check("有便签筛选保留已标注论文", home._list.count() == 1)
+        home._pill_all.click()
+        grabbed = home.grab()
+        check("主界面可离屏渲染", not grabbed.isNull() and grabbed.width() >= 640)
+        home._cfg.library.dirs = []
+        home._cfg.library.recent = []
+        home.refresh()
+        check("无论文显示引导空状态", not home._empty.isHidden() and not home._empty_open.isHidden())
+        home._cfg.library.dirs = [str(temp)]
+        home.refresh()
+
         window = ReaderWindow(pdf, cfg)
         window.show()
         restored = pump(app, 6.0, lambda: window._page_input.page > 1)

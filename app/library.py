@@ -140,8 +140,9 @@ def describe_time(entry: PaperEntry) -> str:
         return f"{int(seconds // 60)} 分钟前"
     if stamp.date() == now.date():
         return "今天"
-    if delta.days == 1:
+    day_gap = (now.date() - stamp.date()).days
+    if day_gap == 1:
         return "昨天"
-    if delta.days < 30:
-        return f"{delta.days} 天前"
+    if day_gap < 30:
+        return f"{day_gap} 天前"
     return stamp.strftime("%Y-%m-%d")
