@@ -11,7 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QIntValidator, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -623,6 +623,7 @@ class ReaderWindow(QMainWindow):
             page=job.page_index,
             rect=(0.0, 0.0, 0.0, 0.0),
             width=width,
+            z_order=self._next_note_z(),
         )
         item = NoteItem(note, page, self._cfg.ui)
         item.set_text(text, state)
@@ -633,23 +634,48 @@ class ReaderWindow(QMainWindow):
             page.page_width,
             page.page_height,
         )
-        item.setPos(origin)
+        item.set_page_pos(origin)
         self._wire_note_item(item)
         self._notes.append(item)
         return item
+
+    def _next_note_z(self) -> int:
+        return max((item.note.z_order for item in self._notes), default=0) + 1
 
     def _wire_note_item(self, item: NoteItem) -> None:
         item.moved.connect(self._on_note_moved)
         item.edit_requested.connect(self._edit_note)
         item.copy_requested.connect(self._copy_note)
         item.copy_source_requested.connect(self._copy_source)
+        item.bring_to_front_requested.connect(self._bring_note_to_front)
+        item.send_to_back_requested.connect(self._send_note_to_back)
         item.delete_requested.connect(self._delete_note)
         item.retry_requested.connect(self._retry_note)
 
     def _on_note_moved(self, item: NoteItem) -> None:
+        center = item.pos() + QPointF(item.note_width / 2.0, min(24.0, item.note_height / 2.0))
+        target_page = self._view.nearest_page_at(center)
+        if target_page is not None:
+            item.reanchor_page(target_page)
         note = item.sync_note()
         if note.id in self._saved_ids:
             self._persist(note)
+
+    def _bring_note_to_front(self, item: NoteItem) -> None:
+        top = max((other.note.z_order for other in self._notes if other is not item), default=0)
+        if item.note.z_order <= top:
+            item.set_z_order(top + 1)
+            note = item.sync_note()
+            if note.id in self._saved_ids:
+                self._persist(note)
+
+    def _send_note_to_back(self, item: NoteItem) -> None:
+        bottom = min((other.note.z_order for other in self._notes if other is not item), default=0)
+        if item.note.z_order >= bottom:
+            item.set_z_order(bottom - 1)
+            note = item.sync_note()
+            if note.id in self._saved_ids:
+                self._persist(note)
 
     def _edit_note(self, item: NoteItem) -> None:
         text, accepted = TextEditDialog.get_text(
@@ -846,12 +872,11 @@ class ReaderWindow(QMainWindow):
             return
 
         self._job_seq += 1
+        page_pos = item.page_pos()
         job = _Job(
             job_id=self._job_seq,
             page_index=item.note.page,
-            rect_local=QRectF(
-                item.pos().x(), item.pos().y(), item.note_width, item.note_height
-            ),
+            rect_local=QRectF(page_pos.x(), page_pos.y(), item.note_width, item.note_height),
             rect_pdf=item.note.rect,
         )
         job.note_item = item
@@ -924,7 +949,7 @@ class ReaderWindow(QMainWindow):
             item.set_error("上次翻译失败，点「重试」重新翻译")
         else:
             item.set_text("", "ok")
-        item.setPos(note.rect[0], page.page_height - note.rect[3])
+        item.set_page_pos(note.rect[0], page.page_height - note.rect[3])
         item.sync_note()
         self._wire_note_item(item)
         self._notes.append(item)

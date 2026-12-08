@@ -489,6 +489,19 @@ class ReaderView(QGraphicsView):
         self.render_failed.emit(f"第 {page_index + 1} 页渲染失败：{message}")
 
     # ---------------------------------------------------------- 框选
+    def nearest_page_at(self, scene_pos: QPointF) -> PageItem | None:
+        """返回包含该场景点的页面；落在页间空隙时返回纵向最近的一页。"""
+        hit = self._page_at(scene_pos)
+        if hit is not None:
+            return hit
+        if not self._items:
+            return None
+        y = scene_pos.y()
+        return min(
+            self._items,
+            key=lambda item: abs((item.pos().y() + item.page_height / 2.0) - y),
+        )
+
     def _page_at(self, scene_pos: QPointF) -> PageItem | None:
         for item in self._items:
             if item.sceneBoundingRect().contains(scene_pos):

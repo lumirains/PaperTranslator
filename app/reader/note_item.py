@@ -38,6 +38,11 @@ MIN_NOTE_WIDTH = 120.0
 PAGE_MARGIN = 24.0
 EDGE_GRAB = 6.0  # 左右边缘的可抓取宽度
 SHADOW_PAD = 10.0  # boundingRect 向外扩，给投影留位置
+# 用 4 倍字号排版再缩回 1/4 绘制：绕开 Windows 下 8px 小字号整数网格量化造成的英文字距错乱
+TEXT_SCALE = 4.0
+# 便签全部作为场景顶层项渲染（PDF 页面 z=0），跨页拖动永远压在所有 PDF 页面之上
+NOTE_Z_BASE = 10000.0
+NOTE_Z_DRAG = 1_000_000.0
 
 
 class NoteItem(QGraphicsObject):
@@ -47,11 +52,13 @@ class NoteItem(QGraphicsObject):
     edit_requested = Signal(object)
     copy_requested = Signal(object)
     copy_source_requested = Signal(object)
+    bring_to_front_requested = Signal(object)
+    send_to_back_requested = Signal(object)
     delete_requested = Signal(object)
     retry_requested = Signal(object)
 
     def __init__(self, note: Note, page: PageItem, ui: UIConfig) -> None:
-        super().__init__(page)
+        super().__init__(None)
         self._note = note
         self._page = page
         self._font_size = float(ui.note_font_size)
@@ -66,6 +73,7 @@ class NoteItem(QGraphicsObject):
         self._line_count = 1
         self._spacing = self._font_size * self._line_ratio
         self._glyph_height = self._font_size
+        self._layouts: list[QTextLayout] = []
         self._layout = QTextLayout("", self._make_font())
         self._hovered = False
         self._dragging = False
@@ -78,7 +86,9 @@ class NoteItem(QGraphicsObject):
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.SizeAllCursor)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
-        self.setZValue(20.0)
+        self._apply_z()
+        if page.scene() is not None:
+            page.scene().addItem(self)
 
         self.rebuild("", "ok")
 
@@ -103,10 +113,32 @@ class NoteItem(QGraphicsObject):
     def note_height(self) -> float:
         return self._height
 
-    def _make_font(self) -> QFont:
-        """用 pixelSize 表示页面 pt，避免 96 DPI 把字号放大。"""
+    def page_pos(self) -> QPointF:
+        """相对锚定页面左上角的局部坐标（pt）。"""
+        return self.pos() - self._page.pos()
+
+    def set_page_pos(self, pos_or_x: QPointF | float, y: float | None = None) -> None:
+        local = QPointF(pos_or_x, y) if y is not None else QPointF(pos_or_x)
+        self.setPos(self._page.pos() + local)
+
+    def reanchor_page(self, page: PageItem) -> None:
+        """拖到别的页面上时更新归属页，保持当前场景坐标不变。"""
+        self._page = page
+        self._note.page = page.page_index
+
+    def _apply_z(self) -> None:
+        self.setZValue(max(10.0, NOTE_Z_BASE + float(self._note.z_order)))
+
+    def set_z_order(self, z_order: int) -> None:
+        self._note.z_order = int(z_order)
+        self._apply_z()
+
+    def _make_font(self, scale: float = TEXT_SCALE) -> QFont:
+        """用高倍率 pixelSize + 无网格微调排版，保证小字号英文字符间距均匀。"""
         font = QFont(FONT_FAMILY)
-        font.setPixelSize(max(6, int(round(self._font_size))))
+        font.setPixelSize(max(6, int(round(self._font_size * scale))))
+        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         return font
 
     # ---------------------------------------------------------- 内容
@@ -122,36 +154,52 @@ class NoteItem(QGraphicsObject):
         self.rebuild(self._text, self._state)
 
     def rebuild(self, text: str, state: str) -> None:
-        font = self._make_font()
-        layout = QTextLayout(text or "", font)
+        font = self._make_font(TEXT_SCALE)
         option = QTextOption()
         option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        layout.setTextOption(option)
+        # 译文启用两端对齐，段落末行自动保持左对齐；加载/报错短提示保持左对齐
+        if state == "ok":
+            option.setAlignment(Qt.AlignmentFlag.AlignJustify)
+        else:
+            option.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
         content_width = max(20.0, self._width - 2 * PAD_X)
         metrics = QFontMetricsF(font)
-        glyph_height = metrics.height()
+        glyph_height = metrics.height() / TEXT_SCALE
         # 行距至少能塞下「文字 + 线距 + 一点余量」，否则线会贴到下一行
         spacing = max(
             self._font_size * self._line_ratio,
             glyph_height + self._rule_gap + 1.5,
         )
 
-        layout.beginLayout()
+        # 按段落拆成多个 QTextLayout：硬换行处正常分段，段落末行不会被强行拉散
+        paragraphs = (text or "").replace("\r\n", "\n").split("\n")
+        layouts: list[QTextLayout] = []
         count = 0
-        while True:
-            line = layout.createLine()
-            if not line.isValid():
-                break
-            line.setLineWidth(content_width)
-            line.setPosition(QPointF(PAD_X, PAD_Y + count * spacing))
-            count += 1
-        layout.endLayout()
+        scaled_width = content_width * TEXT_SCALE
+        scaled_x = PAD_X * TEXT_SCALE
+        for paragraph in paragraphs:
+            if not paragraph:
+                count += 1
+                continue
+            layout = QTextLayout(paragraph, font)
+            layout.setTextOption(option)
+            layout.beginLayout()
+            while True:
+                line = layout.createLine()
+                if not line.isValid():
+                    break
+                line.setLineWidth(scaled_width)
+                line.setPosition(QPointF(scaled_x, (PAD_Y + count * spacing) * TEXT_SCALE))
+                count += 1
+            layout.endLayout()
+            layouts.append(layout)
 
         extra = RETRY_GAP + RETRY_H if state == "error" else 0.0
 
         self.prepareGeometryChange()
-        self._layout = layout
+        self._layouts = layouts
+        self._layout = layouts[0] if layouts else QTextLayout("", font)
         self._line_count = max(1, count)
         self._spacing = spacing
         self._glyph_height = glyph_height
@@ -167,7 +215,9 @@ class NoteItem(QGraphicsObject):
 
     def sync_note(self) -> Note:
         """把当前几何写回数据模型。"""
-        local = QRectF(self.pos().x(), self.pos().y(), self._width, self._height)
+        local_pos = self.page_pos()
+        local = QRectF(local_pos.x(), local_pos.y(), self._width, self._height)
+        self._note.page = self._page.page_index
         self._note.rect = self._page.to_pdf_rect(local)
         self._note.width = self._width
         return self._note
@@ -225,18 +275,31 @@ class NoteItem(QGraphicsObject):
         else:
             color = NOTE_TEXT_ERROR
         painter.setPen(color)
-        self._layout.draw(painter, QPointF(0.0, 0.0))
+        if self._layouts:
+            painter.save()
+            painter.scale(1.0 / TEXT_SCALE, 1.0 / TEXT_SCALE)
+            for layout in self._layouts:
+                layout.draw(painter, QPointF(0.0, 0.0))
+            painter.restore()
 
         if self._state == "error" and not self._retry_rect.isNull():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(NOTE_BORDER_ERROR, 1.0))
             painter.drawRoundedRect(self._retry_rect, 6.0, 6.0)
-            font = self._make_font()
+            painter.save()
+            painter.scale(1.0 / TEXT_SCALE, 1.0 / TEXT_SCALE)
+            font = self._make_font(TEXT_SCALE)
             font.setBold(True)
             painter.setFont(font)
             painter.setPen(NOTE_BORDER_ERROR)
-            painter.drawText(self._retry_rect, Qt.AlignmentFlag.AlignCenter, "重试")
-            painter.setFont(self._make_font())
+            scaled_retry = QRectF(
+                self._retry_rect.x() * TEXT_SCALE,
+                self._retry_rect.y() * TEXT_SCALE,
+                self._retry_rect.width() * TEXT_SCALE,
+                self._retry_rect.height() * TEXT_SCALE,
+            )
+            painter.drawText(scaled_retry, Qt.AlignmentFlag.AlignCenter, "重试")
+            painter.restore()
 
     # ---------------------------------------------------------- 交互
     def _edge_at(self, local: QPointF) -> str:
@@ -247,9 +310,22 @@ class NoteItem(QGraphicsObject):
         return ""
 
     def _clamped_position(self, target: QPointF) -> QPointF:
-        max_x = max(0.0, self._page.page_width - 40.0)
-        max_y = max(0.0, self._page.page_height - 24.0)
-        return QPointF(min(max(target.x(), 0.0), max_x), min(max(target.y(), 0.0), max_y))
+        scene = self.scene()
+        bounds = scene.sceneRect() if scene is not None else QRectF()
+        if not bounds.isNull() and bounds.width() > 40.0 and bounds.height() > 24.0:
+            max_x = max(bounds.left(), bounds.right() - 40.0)
+            max_y = max(bounds.top(), bounds.bottom() - 24.0)
+            return QPointF(
+                min(max(target.x(), bounds.left()), max_x),
+                min(max(target.y(), bounds.top()), max_y),
+            )
+        origin = self._page.pos()
+        max_x = origin.x() + max(0.0, self._page.page_width - 40.0)
+        max_y = origin.y() + max(0.0, self._page.page_height - 24.0)
+        return QPointF(
+            min(max(target.x(), origin.x()), max_x),
+            min(max(target.y(), origin.y()), max_y),
+        )
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -263,12 +339,12 @@ class NoteItem(QGraphicsObject):
                 self._resize_start_x = event.scenePos().x()
                 self._resize_start_width = self._width
                 self._resize_right = self.pos().x() + self._width
-                self.setZValue(30.0)
+                self.setZValue(NOTE_Z_DRAG)
                 event.accept()
                 return
             self._dragging = True
             self._drag_offset = event.pos()
-            self.setZValue(30.0)
+            self.setZValue(NOTE_Z_DRAG)
             event.accept()
             return
         super().mousePressEvent(event)
@@ -276,11 +352,15 @@ class NoteItem(QGraphicsObject):
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if self._resizing:
             delta = event.scenePos().x() - self._resize_start_x
+            page_left = self._page.pos().x()
             if self._resizing == "right":
-                limit = max(MIN_NOTE_WIDTH, self._page.page_width - PAGE_MARGIN - self.pos().x())
+                limit = max(
+                    MIN_NOTE_WIDTH,
+                    page_left + self._page.page_width - PAGE_MARGIN - self.pos().x(),
+                )
                 self.set_width(min(max(self._resize_start_width + delta, MIN_NOTE_WIDTH), limit))
             else:
-                limit = max(MIN_NOTE_WIDTH, self._resize_right - PAGE_MARGIN)
+                limit = max(MIN_NOTE_WIDTH, self._resize_right - (page_left + PAGE_MARGIN))
                 width = min(max(self._resize_start_width - delta, MIN_NOTE_WIDTH), limit)
                 self.set_width(width)
                 self.setPos(self._resize_right - self._width, self.pos().y())
@@ -288,7 +368,7 @@ class NoteItem(QGraphicsObject):
             return
 
         if self._dragging:
-            target = self.mapToParent(event.pos()) - self._drag_offset
+            target = self.mapToScene(event.pos()) - self._drag_offset
             self.setPos(self._clamped_position(target))
             event.accept()
             return
@@ -298,7 +378,7 @@ class NoteItem(QGraphicsObject):
         if event.button() == Qt.MouseButton.LeftButton and (self._dragging or self._resizing):
             self._dragging = False
             self._resizing = ""
-            self.setZValue(20.0)
+            self._apply_z()
             self.moved.emit(self)
             event.accept()
             return
@@ -333,6 +413,8 @@ class NoteItem(QGraphicsObject):
         act_source.setEnabled(bool(self._note.source_text.strip()))
         menu.addSeparator()
         act_edit = menu.addAction("编辑文本")
+        act_front = menu.addAction("置于顶层")
+        act_back = menu.addAction("置于底层")
         menu.addSeparator()
         act_delete = menu.addAction("删除")
 
@@ -343,6 +425,10 @@ class NoteItem(QGraphicsObject):
             self.copy_requested.emit(self)
         elif chosen is act_source:
             self.copy_source_requested.emit(self)
+        elif chosen is act_front:
+            self.bring_to_front_requested.emit(self)
+        elif chosen is act_back:
+            self.send_to_back_requested.emit(self)
         elif chosen is act_delete:
             self.delete_requested.emit(self)
 

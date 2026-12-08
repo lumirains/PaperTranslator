@@ -349,7 +349,7 @@ def main() -> int:
         note_item.set_width(340)
         check("改宽度后高度重算", note_item.note_height < long_height, f"{long_height:.0f} -> {note_item.note_height:.0f}")
 
-        note_item.setPos(120, 200)
+        note_item.set_page_pos(120, 200)
         synced = note_item.sync_note()
         check(
             "便签矩形换算为 PDF 坐标",
@@ -395,8 +395,8 @@ def main() -> int:
 
         resize_note = Note(id="n_resize", page=0, rect=(100, 300, 300, 340), width=200)
         resize_item = SmokeNoteItem(resize_note, page, cfg.ui)
-        resize_item.setPos(100.0, 300.0)
-        origin = page.pos()
+        resize_item.set_page_pos(100.0, 300.0)
+        origin = resize_item.pos()
         start_local = QPointF(resize_item.note_width - 2.0, 10.0)
         resize_item.mousePressEvent(
             scene_event(
@@ -1174,6 +1174,80 @@ def main() -> int:
         pump(app, 2.0, lambda: len(rm_ctrl._readers) == 1)
         check("再次打开已移除的论文会自动取消隐藏", str(rm_pdf) not in rm_ctrl._cfg.library.hidden)
         rm_ctrl.quit()
+        app.processEvents()
+
+        print("23) 便签排版（无网格量化+两端对齐）与跨页层级/置顶置底")
+        from PySide6.QtGui import QFont as SmokeFont
+
+        z_cfg = SmokeConfig()
+        z_cfg.llm.provider = "mock"
+        z_cfg.ocr.gpu = "off"
+        z_win = SmokeReader(pdf, z_cfg)
+        z_win.resize(1000, 800)
+        z_win.show()
+        pump(app, 0.5)
+
+        p0 = z_win._view.page_item(0)
+        p1 = z_win._view.page_item(1)
+        n1 = Note(
+            id="n_z1",
+            page=0,
+            rect=(60.0, 100.0, 300.0, 160.0),
+            width=240.0,
+            translated_text="副本上应用了 LoRA。一个独立的存在度解码器 (presence decoder)。\n第二段。",
+            z_order=1,
+        )
+        n2 = Note(
+            id="n_z2",
+            page=0,
+            rect=(80.0, 120.0, 320.0, 180.0),
+            width=240.0,
+            translated_text="另一条重叠的便签",
+            z_order=2,
+        )
+        item1 = z_win._add_note_item(n1, saved=False)
+        z_win._persist(n1)
+        item2 = z_win._add_note_item(n2, saved=False)
+        z_win._persist(n2)
+
+        check(
+            "译文启用无网格微调并按 4x 排版",
+            item1._make_font().hintingPreference() == SmokeFont.HintingPreference.PreferNoHinting
+            and item1._make_font().pixelSize() >= 24,
+        )
+        check(
+            "译文分段并启用两端对齐",
+            len(item1._layouts) == 2
+            and item1._layouts[0].textOption().alignment() == Qt.AlignmentFlag.AlignJustify,
+        )
+        check(
+            "便签作为顶层项永远高于所有 PDF 页面",
+            item1.parentItem() is None and item1.zValue() > p1.zValue(),
+            f"note_z={item1.zValue()} page1_z={p1.zValue()}",
+        )
+
+        # 把第 1 页便签拖到第 2 页上，检查层级仍在第 2 页之上且自动重锚定到第 2 页
+        item1.setPos(p1.pos() + QPointF(60.0, 80.0))
+        z_win._on_note_moved(item1)
+        check(
+            "第 1 页便签拖到第 2 页后仍压在页面之上并更新页码",
+            item1.zValue() > p1.zValue() and item1.note.page == 1,
+            f"page={item1.note.page} z={item1.zValue()}",
+        )
+
+        # 右键置于顶层 / 置于底层并持久化
+        check("初始 item2 在 item1 上方", item2.zValue() > item1.zValue())
+        z_win._bring_note_to_front(item1)
+        check("置于顶层后 item1 在 item2 上方", item1.zValue() > item2.zValue())
+        z_win._send_note_to_back(item1)
+        check("置于底层后 item1 回到 item2 下方（仍高于 PDF）", p1.zValue() < item1.zValue() < item2.zValue())
+        reloaded_z = {n.id: n.z_order for n in NoteStore(pdf).load()}
+        check(
+            "层级顺序写入 notes.json",
+            reloaded_z.get("n_z1", 0) < reloaded_z.get("n_z2", 0),
+            str(reloaded_z),
+        )
+        z_win.close()
         app.processEvents()
 
         view.close()

@@ -185,6 +185,7 @@ class Note:
     translated_text: str = ""
     image: str = ""
     created_at: str = field(default_factory=_now)
+    z_order: int = 0
 
     @classmethod
     def from_raw(cls, raw: dict) -> "Note":
@@ -200,6 +201,7 @@ class Note:
             translated_text=str(raw.get("translated_text", "")),
             image=str(raw.get("image", "")),
             created_at=str(raw.get("created_at") or _now()),
+            z_order=int(raw.get("z_order", 0) or 0),
         )
 
     def to_raw(self) -> dict:
