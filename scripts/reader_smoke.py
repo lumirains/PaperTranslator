@@ -796,6 +796,319 @@ def main() -> int:
         )
         provider.close()
 
+        print("19) 存储、提示词、代理、导出")
+        import app.notes as notes_module
+        from app.config import build_system_prompt as smoke_prompt
+        from app.notes import export_notes_markdown, fallback_dir, primary_dir
+        from app.paths import atomic_write_text
+        from app.translator import with_abstract as smoke_with_abstract
+
+        ro_pdf = temp / "readonly.pdf"
+        ro_pdf.write_bytes(pdf.read_bytes())
+        real_writable = notes_module._is_writable
+        notes_module._is_writable = lambda _directory: False  # 模拟论文目录只读
+        try:
+            ro_store = NoteStore(ro_pdf)
+            ro_store.add(Note(id="n_ro", page=0, rect=(10, 10, 110, 50), width=100, translated_text="x"))
+            ro_high = HighlightStore(ro_pdf)
+            ro_high.save([Stroke(id="s_ro", page=0, width=10, color="#F2C94C", points=[(1.0, 2.0)])])
+        finally:
+            notes_module._is_writable = real_writable
+        check(
+            "只读目录便签回退写到数据目录",
+            (fallback_dir(ro_pdf) / "notes.json").is_file() and not primary_dir(ro_pdf).exists(),
+            str(fallback_dir(ro_pdf)),
+        )
+        check("只读目录荧光笔回退写盘", (fallback_dir(ro_pdf) / "highlights.json").is_file())
+        check("回退目录能读回便签", len(NoteStore(ro_pdf).load()) == 1)
+
+        atomic_target = temp / "atomic" / "data.json"
+        atomic_write_text(atomic_target, '{"a": 1}')
+        atomic_write_text(atomic_target, '{"a": 2}')
+        leftovers = [p.name for p in atomic_target.parent.iterdir() if p.name != "data.json"]
+        check(
+            "原子写盘覆写且不留临时文件",
+            atomic_target.read_text(encoding="utf-8") == '{"a": 2}' and not leftovers,
+            str(leftovers),
+        )
+
+        proxy_before = os.environ.get("HTTPS_PROXY")
+        proxy_cfg = SmokeConfig()
+        proxy_cfg.llm.provider = "deepseek"
+        proxy_cfg.llm.api_key = "x"
+        proxy_cfg.llm.model = "deepseek-chat"
+        proxy_cfg.proxy = "http://127.0.0.1:7897"
+        proxy_provider = build_provider(proxy_cfg)
+        check(
+            "构建翻译客户端不污染 HTTPS_PROXY 环境变量",
+            os.environ.get("HTTPS_PROXY") == proxy_before,
+            str(os.environ.get("HTTPS_PROXY")),
+        )
+        proxy_provider.close()
+
+        custom = "自定义提示词，摘要：{abstract}，结束"
+        check("{abstract} 占位符被替换", smoke_prompt("ABS", template=custom) == "自定义提示词，摘要：ABS，结束")
+        check(
+            "自定义提示词无占位符时追加摘要",
+            smoke_prompt("ABS", template="只翻译").endswith("【论文摘要】\nABS"),
+        )
+        custom_cfg = SmokeConfig()
+        custom_cfg.llm.system_prompt = "我的提示词 {abstract}"
+        check(
+            "自定义 system_prompt 不再被摘要注入覆盖",
+            smoke_with_abstract(custom_cfg, "CLIP").llm.system_prompt == "我的提示词 CLIP",
+        )
+
+        md = export_notes_markdown(
+            pdf,
+            PaperMeta(pdf=str(pdf), abstract="摘要文本"),
+            [
+                Note(id="b", page=2, rect=(0, 0, 10, 10), width=10, source_text="hel-\nlo world", translated_text="你好"),
+                Note(id="a", page=0, rect=(0, 0, 10, 10), width=10, source_text="first", translated_text="第一"),
+            ],
+        )
+        check(
+            "导出 Markdown 结构",
+            md.startswith("# paper")
+            and "## 摘要" in md
+            and md.index("## 第 1 页") < md.index("## 第 3 页")
+            and "> 原文：hello world" in md,
+        )
+
+        print("20) 清晰度与异步选区渲染")
+        from reportlab.lib.pagesizes import LETTER
+        from reportlab.pdfgen import canvas as rl_canvas
+
+        color_pdf = temp / "color.pdf"
+        pdf_canvas = rl_canvas.Canvas(str(color_pdf), pagesize=LETTER)
+        pdf_canvas.setFillColorRGB(1, 0, 0)
+        pdf_canvas.rect(100, 500, 200, 100, stroke=0, fill=1)
+        pdf_canvas.showPage()
+        pdf_canvas.save()
+        red_region = render_region(color_pdf, 0, (150.0, 520.0, 250.0, 580.0), dpi=100.0, pad=0.0)
+        mean_rgb = red_region.reshape(-1, 3).mean(axis=0)
+        check(
+            "选区渲染为 RGB 通道顺序（红色不再变蓝）",
+            mean_rgb[0] > 200 and mean_rgb[2] < 60,
+            f"RGB={tuple(int(v) for v in mean_rgb)}",
+        )
+
+        color_sizes = read_page_sizes(color_pdf)
+        color_view = ReaderView()
+        color_view.resize(900, 700)
+        color_view.show()
+        color_view.open_document(color_pdf, color_sizes, gap=16, prefetch=0)
+        color_view.set_zoom(1.0)
+        got_bitmap = pump(app, 8.0, lambda: color_view._items[0].has_bitmap)
+        check("整页渲染完成", got_bitmap)
+        if got_bitmap:
+            color_item = color_view._items[0]
+            sample = color_item._pixmap.toImage().pixelColor(
+                int(200 * color_item.render_scale), int((792 - 550) * color_item.render_scale)
+            )
+            check(
+                "整页渲染颜色正确（红色区域）",
+                sample.red() > 200 and sample.blue() < 60,
+                f"rgb=({sample.red()},{sample.green()},{sample.blue()})",
+            )
+            matched = color_item._pixmap.width() / color_item.page_width
+            aligned_img = QImage(900, 1100, QImage.Format.Format_ARGB32)
+            aligned_img.fill(0)
+            aligned_painter = QPainter(aligned_img)
+            aligned_painter.translate(10.3, 20.7)
+            aligned_painter.scale(matched, matched)
+            check(
+                "位图与物理像素一致时走整数像素 1:1 贴图",
+                color_item._paint_pixel_aligned(aligned_painter, color_item.boundingRect()),
+            )
+            aligned_painter.end()
+            off_painter = QPainter(aligned_img)
+            off_painter.scale(matched * 1.5, matched * 1.5)
+            check(
+                "尺寸不匹配时回落到平滑缩放",
+                not color_item._paint_pixel_aligned(off_painter, color_item.boundingRect()),
+            )
+            off_painter.end()
+        target_scale = color_view._render_scale_target()
+        check(
+            "渲染倍率精确对齐屏幕像素（100% 缩放即 1.0）",
+            abs(target_scale - color_view.devicePixelRatioF()) < 0.01,
+            f"target={target_scale:.3f}",
+        )
+
+        region_hits: list = []
+        color_view.region_rendered.connect(lambda rid, img: region_hits.append((rid, img)))
+        rid = color_view.request_region(0, (150.0, 520.0, 250.0, 580.0), dpi=100.0)
+        got_region = pump(app, 8.0, lambda: bool(region_hits))
+        check(
+            "异步选区渲染回传图像",
+            got_region and region_hits[0][0] == rid and region_hits[0][1].shape[2] == 3,
+            str(region_hits[0][1].shape) if region_hits else "无结果",
+        )
+        color_view.close()
+        app.processEvents()
+
+        print("21) 多段连选 / 摘要 OCR / 撤销")
+        from app.highlights import HighlightStore as SmokeHighlightStore
+        from app.reader.editor import TextEditDialog as SmokeDialog
+
+        multi_cfg = SmokeConfig()
+        multi_cfg.llm.provider = "mock"
+        multi_cfg.ocr.gpu = "off"
+        multi_ocr = SmokeOcr(use_gpu=False)
+        multi_ocr.start()
+        pump(app, 40.0, lambda: multi_ocr.status != OCR_LOADING)
+        mwin = SmokeReader(pdf, multi_cfg, ocr=multi_ocr)
+        mwin.resize(1000, 800)
+        mwin.show()
+        pump(app, 1.0)
+        mview = mwin._view
+
+        def drag_select(page_index, x, y, w, h):
+            page = mview.page_item(page_index)
+            top_left = page.pos() + QPointF(x, y)
+            mview._start_selection(page, top_left)
+            mview._update_selection(top_left + QPointF(w, h))
+            mview._finish_selection()
+
+        mview.set_multi_mode(True)
+        drag_select(0, 60, 50, 480, 50)
+        drag_select(0, 60, 120, 480, 40)
+        check(
+            "连选暂存两段并显示浮条",
+            mview.staged_count == 2 and mwin._bar.isVisible(),
+            f"{mview.staged_count} 段",
+        )
+        mview.pop_staged()
+        check("撤销上框只剔掉最后一段", mview.staged_count == 1)
+        drag_select(1, 60, 50, 480, 50)
+        check("跨页连选可以继续加框", mview.staged_count == 2)
+
+        notes_before = len(mwin._notes)
+        mwin._commit_staged("translate")
+        merged_done = pump(
+            app,
+            60.0,
+            lambda: len(mwin._notes) == notes_before + 1
+            and mwin._notes[-1]._state == "ok"
+            and not mwin._jobs,
+        )
+        merged_item = mwin._notes[-1] if mwin._notes else None
+        check("连选合并只生成 1 条便签", merged_done, f"{len(mwin._notes)} 条")
+        parts = merged_item.note.source_text.split("\n\n") if merged_item else []
+        check(
+            "便签原文是两段 OCR 按编号拼接",
+            len(parts) == 2 and all(part.strip() for part in parts),
+            repr(merged_item.note.source_text[:50]) if merged_item else "",
+        )
+        check(
+            "提交后退出连选并清掉选区框",
+            not mview.is_multi_mode
+            and mview.staged_count == 0
+            and not mview._job_overlays
+            and not mwin._bar.isVisible()
+            and not mwin._act_multi.isChecked(),
+        )
+
+        drag_select(0, 60, 50, 480, 50)
+        drag_select(0, 60, 120, 480, 40)
+        job_ids = sorted(mview._job_overlays)
+        check("两个并发任务各自持有选区框", len(job_ids) == 2, str(job_ids))
+        if len(job_ids) == 2:
+            mview.clear_job_selection(job_ids[0])
+            check(
+                "清除一个任务的选区框不影响另一个",
+                job_ids[1] in mview._job_overlays and job_ids[0] not in mview._job_overlays,
+            )
+        pump(app, 60.0, lambda: not mwin._jobs)
+        check("并发任务结束后选区框全部清理", not mview._job_overlays)
+
+        captured_prefill: list[str] = []
+
+        def fake_dialog(cls, parent, title, hint, text, extra_action=""):
+            captured_prefill.append(text)
+            return text, False, False
+
+        original_dialog = SmokeDialog.__dict__["get_text_or_action"]
+        SmokeDialog.get_text_or_action = classmethod(fake_dialog)
+        try:
+            mwin._begin_abstract_capture("已有草稿")
+            check(
+                "摘要框选进入连选并显示浮条",
+                mview.is_multi_mode and mwin._abstract_capture and mwin._bar.isVisible(),
+            )
+            drag_select(0, 60, 50, 480, 50)
+            drag_select(1, 60, 50, 480, 50)
+            mwin._commit_staged("abstract")
+            got_prefill = pump(app, 60.0, lambda: bool(captured_prefill))
+            check(
+                "摘要识别后弹出摘要框并带入合并文本",
+                got_prefill
+                and captured_prefill[0].startswith("已有草稿")
+                and len(captured_prefill[0]) > len("已有草稿") + 8,
+                repr(captured_prefill[0][:60]) if captured_prefill else "没有弹窗",
+            )
+            check(
+                "摘要框选结束后浮条消失",
+                not mwin._abstract_capture and not mwin._bar.isVisible(),
+            )
+        finally:
+            SmokeDialog.get_text_or_action = original_dialog
+
+        deleted_id = mwin._notes[-1].note.id
+        total_notes = len(NoteStore(pdf).load())
+        mwin._delete_note(mwin._notes[-1])
+        check("删除便签后少一条", len(NoteStore(pdf).load()) == total_notes - 1)
+        mwin._on_undo()
+        check(
+            "Ctrl+Z 恢复被删便签并重新落盘",
+            any(n.id == deleted_id for n in NoteStore(pdf).load())
+            and any(item.note.id == deleted_id for item in mwin._notes),
+        )
+
+        mview.set_mode("highlight")
+        hpage = mview.page_item(0)
+        hlayer = hpage.highlights
+        base_count = hlayer.count
+        base_total = len(SmokeHighlightStore(pdf).load())
+        hstart = hpage.pos() + QPointF(80.0, 300.0)
+        mview._begin_stroke(hpage, hstart)
+        for step in range(1, 6):
+            mview._extend_stroke(hstart + QPointF(step * 24.0, step * 5.0))
+        mview._finish_stroke()
+        check("新画一笔", hlayer.count == base_count + 1)
+        mwin._on_undo()
+        check(
+            "Ctrl+Z 撤销刚画的一笔并落盘",
+            hlayer.count == base_count and len(SmokeHighlightStore(pdf).load()) == base_total,
+        )
+        mview._begin_stroke(hpage, hstart)
+        for step in range(1, 6):
+            mview._extend_stroke(hstart + QPointF(step * 24.0, step * 5.0))
+        mview._finish_stroke()
+        mview._begin_erase(hpage, hstart + QPointF(48.0, 10.0))
+        mview._end_erase()
+        check("右键擦除后少一笔", hlayer.count == base_count)
+        mwin._on_undo()
+        check(
+            "Ctrl+Z 恢复被擦掉的荧光笔",
+            hlayer.count == base_count + 1
+            and len(SmokeHighlightStore(pdf).load()) == base_total + 1,
+        )
+
+        mwin.close()
+        app.processEvents()
+        multi_ocr.shutdown()
+
+        home2 = HomeWindow(cfg)
+        home2.show()
+        home2.refresh_async()
+        listed = pump(app, 8.0, lambda: home2._list.count() >= 1)
+        check("主界面异步刷新列出论文", listed, f"{home2._list.count()} 项")
+        home2.set_quitting()
+        home2.close()
+        app.processEvents()
+
         view.close()
         app.processEvents()
         print(f"\n全部通过：{len(PASSED)} 项")

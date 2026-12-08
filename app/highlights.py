@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .notes import existing_sidecar, primary_dir, sidecar_dir
+from .paths import atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -92,14 +93,11 @@ class HighlightStore:
         return strokes
 
     def save(self, strokes: list[Stroke]) -> Path:
-        target = self.json_path
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target = self.directory / "highlights.json"
         payload = {
             "pdf": str(self._pdf),
             "updated_at": _now(),
             "strokes": [stroke.to_raw() for stroke in strokes],
         }
-        target.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2))
         return target

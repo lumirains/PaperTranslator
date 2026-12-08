@@ -6,21 +6,24 @@ P2 的主流程：
 
 from __future__ import annotations
 
+import copy
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QIntValidator, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QPushButton,
     QSizePolicy,
     QToolBar,
     QToolButton,
@@ -29,8 +32,16 @@ from PySide6.QtWidgets import (
 
 from ..config import AppConfig
 from ..highlights import HighlightStore, Stroke
-from ..notes import Note, NoteStore, load_meta, new_note_id, save_meta
+from ..notes import (
+    Note,
+    NoteStore,
+    export_notes_markdown,
+    load_meta,
+    new_note_id,
+    save_meta,
+)
 from ..ocr_engine import STATUS_ERROR, STATUS_LOADING, OcrEngine, flatten_text
+from ..paths import atomic_write_text
 from ..translator import TranslationService
 from ..ui_theme import make_app_icon
 from .editor import TextEditDialog
@@ -53,6 +64,21 @@ padding: 6px 14px;
 font-size: 12px;
 """
 
+BAR_QSS = """
+QFrame#MultiBar {
+    background: #FFFDF7;
+    border: 1px solid #E8DFCC;
+    border-radius: 10px;
+}
+QFrame#MultiBar QLabel {
+    color: #38312A;
+    font-size: 12px;
+    background: transparent;
+}
+"""
+
+UNDO_LIMIT = 50
+
 
 @dataclass
 class _Job:
@@ -65,6 +91,11 @@ class _Job:
     note_item: NoteItem | None = None
     source_text: str = ""
     service: TranslationService | None = None
+    # 多段连选：一个任务可以包含多个选区，分别识别后按编号拼接
+    selections: list = field(default_factory=list)
+    kind: str = "translate"  # translate：生成便签；abstract：识别后填进摘要
+    total: int = 1
+    ocr_texts: dict = field(default_factory=dict)
 
 
 class PageNumberEdit(QLineEdit):
@@ -144,10 +175,14 @@ class ReaderWindow(QMainWindow):
         self._store = NoteStore(self._path)
         self._highlight_store = HighlightStore(self._path)
         self._jobs: dict[int, _Job] = {}
-        self._ocr_jobs: dict[int, int] = {}
+        self._ocr_jobs: dict[int, tuple[int, int]] = {}  # ocr_request_id -> (job_id, 段编号)
+        self._region_jobs: dict[int, tuple[int, int]] = {}  # region_id -> (job_id, 段编号)
         self._job_seq = 0
         self._notes: list[NoteItem] = []
         self._saved_ids: set[str] = set()
+        self._undo_stack: list[tuple[str, object]] = []
+        self._abstract_capture = False
+        self._abstract_draft = ""
 
         self._syncing = False
         self._restored = False
@@ -195,6 +230,14 @@ class ReaderWindow(QMainWindow):
         self._view.selection_finished.connect(self._on_selection)
         self._view.mode_changed.connect(self._on_mode_changed)
         self._view.highlights_changed.connect(self._on_highlights_changed)
+        self._view.stroke_added.connect(lambda stroke: self._push_undo("add_stroke", stroke))
+        self._view.strokes_erased.connect(
+            lambda strokes: self._push_undo("erase_strokes", list(strokes))
+        )
+        self._view.staged_changed.connect(self._on_staged_changed)
+        self._view.multi_mode_changed.connect(self._on_multi_mode_changed)
+        self._view.region_rendered.connect(self._on_region_rendered)
+        self._view.region_failed.connect(self._on_region_failed)
         self._view.set_highlight_style(
             self._cfg.ui.highlight_color, self._cfg.ui.highlight_width
         )
@@ -300,6 +343,17 @@ class ReaderWindow(QMainWindow):
         self._act_highlight.clicked.connect(lambda: self._set_mode("highlight"))
         mode_layout.addWidget(self._act_highlight)
 
+        self._act_multi = QToolButton(mode_group)
+        self._act_multi.setText("连选")
+        self._act_multi.setCheckable(True)
+        self._act_multi.setFixedHeight(26)
+        self._act_multi.setMinimumWidth(48)
+        self._act_multi.setToolTip(
+            "连选多段合并翻译：框完按 Enter 发送（也可以直接按住 Shift 框第 1 段进入）"
+        )
+        self._act_multi.clicked.connect(self._on_multi_clicked)
+        mode_layout.addWidget(self._act_multi)
+
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
         self._mode_group.addButton(self._act_select)
@@ -313,8 +367,15 @@ class ReaderWindow(QMainWindow):
         btn_abstract.setText("摘要")
         btn_abstract.setObjectName("Ghost")
         btn_abstract.setToolTip("编辑论文摘要，翻译时注入提示词")
-        btn_abstract.clicked.connect(self._edit_abstract)
+        btn_abstract.clicked.connect(lambda: self._edit_abstract())
         toolbar.addWidget(btn_abstract)
+
+        btn_export = QToolButton(self)
+        btn_export.setText("导出")
+        btn_export.setObjectName("Ghost")
+        btn_export.setToolTip("把本篇的便签导出为 Markdown")
+        btn_export.clicked.connect(self._export_notes)
+        toolbar.addWidget(btn_export)
 
         self.statusBar().setSizeGripEnabled(False)
 
@@ -328,9 +389,21 @@ class ReaderWindow(QMainWindow):
         )
         self._add_shortcut(QKeySequence("Ctrl+="), self._view.zoom_in)
         self._add_shortcut(QKeySequence("Ctrl+-"), self._view.zoom_out)
-        self._add_shortcut(QKeySequence("Ctrl+Z"), self._view.cancel_current)
+        self._add_shortcut(QKeySequence("Ctrl+Z"), self._on_undo)
         self._add_shortcut(QKeySequence("W"), self._toggle_highlighter)
         self._add_shortcut(QKeySequence("Q"), lambda: self._set_mode("select"))
+        # Enter / Esc 只在连选浮条显示时生效，平时不抢页码框和缩放框的按键
+        self._bar_shortcuts: list[QShortcut] = []
+        for seq, slot in (
+            ("Return", self._on_bar_enter),
+            ("Enter", self._on_bar_enter),
+            ("Escape", self._on_bar_escape),
+        ):
+            shortcut = QShortcut(QKeySequence(seq), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(slot)
+            shortcut.setEnabled(False)
+            self._bar_shortcuts.append(shortcut)
 
         # 页面顶部浮一条提示，2 秒后自动消失
         self._toast_label = QLabel(self._view.viewport())
@@ -341,6 +414,9 @@ class ReaderWindow(QMainWindow):
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self._toast_label.hide)
+
+        self._build_multi_bar()
+        self._view.viewport().installEventFilter(self)
 
         if self._ocr is not None:
             self._ocr.recognized.connect(self._on_ocr_recognized)
@@ -423,37 +499,82 @@ class ReaderWindow(QMainWindow):
             self._view.go_to_page(target)
 
     # ---------------------------------------------------------- 框选 → 便签
-    def _on_selection(self, selection: Selection) -> None:
+    def _ocr_ready(self) -> bool:
         if self._ocr is None:
             self._toast("文字识别未就绪，请重启程序")
-            self._view.clear_selection()
-            return
+            return False
         if self._ocr.status == STATUS_ERROR:
             self._toast("文字识别引擎加载失败，详见日志")
-            self._view.clear_selection()
-            return
+            return False
         if self._ocr.status == STATUS_LOADING:
             self._toast("文字识别引擎加载中，请稍候再试")
+            return False
+        return True
+
+    def _on_selection(self, selection: Selection) -> None:
+        """普通单段框选：松手即识别、翻译。"""
+        if not self._ocr_ready():
             self._view.clear_selection()
             return
+        self._begin_job("translate", [selection])
 
+    def _commit_staged(self, kind: str) -> None:
+        """连选浮条「发送」：把所有暂存选区合并成一个任务。"""
+        if self._view.staged_count == 0 or not self._ocr_ready():
+            return
+        self._abstract_capture = False
+        self._begin_job(kind, None)
+        self._update_bar()
+
+    def _begin_job(self, kind: str, selections: list[Selection] | None) -> _Job | None:
+        """selections 为 None 表示取连选暂存区；否则是刚框完的单段。"""
         self._job_seq += 1
+        job_id = self._job_seq
+        if selections is None:
+            selections = self._view.take_staged_for_job(job_id)
+        else:
+            self._view.attach_selection_to_job(job_id)
+        if not selections:
+            return None
+
+        last = selections[-1]
+        anchor = QRectF(last.rect_local)
+        same_page = [s for s in selections if s.page_index == last.page_index]
+        anchor.setWidth(max(s.rect_local.width() for s in same_page))
         job = _Job(
-            job_id=self._job_seq,
-            page_index=selection.page_index,
-            rect_local=QRectF(selection.rect_local),
-            rect_pdf=selection.rect_pdf,
+            job_id=job_id,
+            page_index=last.page_index,
+            rect_local=anchor,
+            rect_pdf=last.rect_pdf,
+            selections=list(selections),
+            kind=kind,
+            total=len(selections),
         )
-        self._jobs[job.job_id] = job
+        self._jobs[job_id] = job
 
-        item = self._create_note_item(job, "识别中…", "loading")
-        if item is None:
-            self._jobs.pop(job.job_id, None)
-            self._view.clear_selection()
+        if kind == "translate":
+            item = self._create_note_item(job, "识别中…", "loading")
+            if item is None:
+                self._jobs.pop(job_id, None)
+                self._view.clear_job_selection(job_id)
+                return None
+            job.note_item = item
+
+        for index, selection in enumerate(selections):
+            self._request_region(job, index, selection)
+            if job_id not in self._jobs:
+                return None  # 渲染阶段已经失败
+        self.statusBar().showMessage(
+            "识别中…" if len(selections) == 1 else f"识别中…（共 {len(selections)} 段）", 1500
+        )
+        return job
+
+    def _request_region(self, job: _Job, index: int, selection: Selection) -> None:
+        region_id = self._view.request_region(selection.page_index, selection.rect_pdf, dpi=200.0)
+        if region_id >= 0:
+            self._region_jobs[region_id] = (job.job_id, index)
             return
-        job.note_item = item
-
-        try:
+        try:  # 没有异步渲染器时退回同步渲染
             image = render_region(
                 self._path, selection.page_index, selection.rect_pdf, dpi=200.0
             )
@@ -461,10 +582,31 @@ class ReaderWindow(QMainWindow):
             log.warning("选区渲染失败：%s", exc)
             self._fail_job(job, "选区渲染失败，请重新框选")
             return
+        self._submit_ocr(job, index, image)
 
+    def _on_region_rendered(self, region_id: int, image: object) -> None:
+        entry = self._region_jobs.pop(region_id, None)
+        if entry is None:
+            return
+        job = self._jobs.get(entry[0])
+        if job is not None:
+            self._submit_ocr(job, entry[1], image)
+
+    def _on_region_failed(self, region_id: int, message: str) -> None:
+        entry = self._region_jobs.pop(region_id, None)
+        if entry is None:
+            return
+        job = self._jobs.get(entry[0])
+        if job is not None:
+            log.warning("选区渲染失败：%s", message)
+            self._fail_job(job, "选区渲染失败，请重新框选")
+
+    def _submit_ocr(self, job: _Job, index: int, image) -> None:
+        if self._ocr is None:
+            self._fail_job(job, "文字识别未就绪，请重启程序")
+            return
         request_id = self._ocr.request(image)
-        self._ocr_jobs[request_id] = job.job_id
-        self.statusBar().showMessage("识别中…", 1500)
+        self._ocr_jobs[request_id] = (job.job_id, index)
 
     def _create_note_item(self, job: _Job, text: str, state: str) -> NoteItem | None:
         page = self._view.page_item(job.page_index)
@@ -523,14 +665,20 @@ class ReaderWindow(QMainWindow):
         self._persist(note)
         self._toast("便签已更新", 1200)
 
-    def _edit_abstract(self) -> None:
+    def _edit_abstract(self, prefill: str | None = None) -> None:
         meta = load_meta(self._path)
-        text, accepted = TextEditDialog.get_text(
+        base = meta.abstract if prefill is None else prefill
+        text, accepted, want_ocr = TextEditDialog.get_text_or_action(
             self,
             "论文摘要",
-            "摘要会随每次翻译注入提示词，帮助模型理解研究背景。只存在论文同名文件夹的 meta.json 里。",
-            meta.abstract,
+            "摘要会随每次翻译注入提示词，帮助模型理解研究背景。可点「框选识别」直接在论文上框选（双栏摘要可连续框多段）。"
+            "只存在论文同名文件夹的 meta.json 里。",
+            base,
+            extra_action="框选识别",
         )
+        if want_ocr:
+            self._begin_abstract_capture(text)
+            return
         if not accepted:
             return
         meta.abstract = text
@@ -560,6 +708,8 @@ class ReaderWindow(QMainWindow):
 
     def _delete_note(self, item: NoteItem) -> None:
         note = item.note
+        if note.id in self._saved_ids:
+            self._push_undo("delete_note", copy.deepcopy(item.sync_note()))
         try:
             self._store.remove(note.id)
         except Exception:
@@ -588,18 +738,43 @@ class ReaderWindow(QMainWindow):
             self._toast("便签保存失败，请检查论文目录是否可写")
 
     def _on_ocr_recognized(self, request_id: int, _lines: list, text: str) -> None:
-        job_id = self._ocr_jobs.pop(request_id, None)
-        if job_id is None:
+        entry = self._ocr_jobs.pop(request_id, None)
+        if entry is None:
             return
-        job = self._jobs.get(job_id)
+        job = self._jobs.get(entry[0])
         if job is None:
             return
 
-        if not text.strip():
+        job.ocr_texts[entry[1]] = text.strip()
+        if len(job.ocr_texts) < job.total:
+            if job.note_item is not None:
+                job.note_item.set_text(
+                    f"识别中 ({len(job.ocr_texts)}/{job.total})…", "loading"
+                )
+            return
+        self._finish_ocr(job)
+
+    def _finish_ocr(self, job: _Job) -> None:
+        """各段都识别完：按编号拼接，翻译任务合并发一次请求，摘要任务填回摘要框。"""
+        parts = [job.ocr_texts.get(i, "") for i in range(job.total)]
+        parts = [part for part in parts if part]
+        if not parts:
             self._fail_job(job, "未识别到文字，换个选区试试")
             return
 
-        job.source_text = text
+        if job.kind == "abstract":
+            self._jobs.pop(job.job_id, None)
+            self._view.clear_job_selection(job.job_id)
+            merged = "\n\n".join(flatten_text(part) for part in parts)
+            draft = self._abstract_draft.rstrip()
+            self._abstract_draft = ""
+            if draft:
+                merged = f"{draft}\n\n{merged}"
+            self._toast(f"已识别 {len(parts)} 段摘要，请核对后保存", 2000)
+            QTimer.singleShot(0, lambda text=merged: self._edit_abstract(prefill=text))
+            return
+
+        job.source_text = "\n\n".join(parts)
         if job.note_item is not None:
             job.note_item.set_text("翻译中…", "loading")
         self._start_translation(job)
@@ -619,10 +794,10 @@ class ReaderWindow(QMainWindow):
         service.translate(job.source_text, self._cfg, abstract=abstract)
 
     def _on_ocr_failed(self, request_id: int, message: str) -> None:
-        job_id = self._ocr_jobs.pop(request_id, None)
-        if job_id is None:
+        entry = self._ocr_jobs.pop(request_id, None)
+        if entry is None:
             return
-        job = self._jobs.get(job_id)
+        job = self._jobs.get(entry[0])
         if job is not None:
             self._fail_job(job, f"识别失败：{message}")
 
@@ -640,7 +815,7 @@ class ReaderWindow(QMainWindow):
             self._persist(note)
 
         self._dispose_service(job)
-        self._view.clear_selection()
+        self._view.clear_job_selection(job.job_id)
         self.statusBar().showMessage("已生成便签", 1500)
 
     def _on_translate_failed(self, job: _Job, message: str) -> None:
@@ -650,7 +825,7 @@ class ReaderWindow(QMainWindow):
             return
         self._jobs.pop(job.job_id, None)
         self._dispose_service(job)
-        self._view.clear_selection()
+        self._view.clear_job_selection(job.job_id)
 
         item = job.note_item
         if item is None:
@@ -704,7 +879,11 @@ class ReaderWindow(QMainWindow):
             item.deleteLater()
 
         self._dispose_service(job)
-        self._view.clear_selection()
+        self._view.clear_job_selection(job.job_id)
+        if job.kind == "abstract":
+            self._abstract_capture = False
+            self._abstract_draft = ""
+            self._update_bar()
         self._toast(message)
 
     def _dispose_service(self, job: _Job) -> None:
@@ -717,8 +896,10 @@ class ReaderWindow(QMainWindow):
     def _abort_jobs(self) -> None:
         for job in list(self._jobs.values()):
             self._dispose_service(job)
+            self._view.clear_job_selection(job.job_id)
         self._jobs.clear()
         self._ocr_jobs.clear()
+        self._region_jobs.clear()
 
     # ---------------------------------------------------------- 便签读取
     def _load_notes(self) -> None:
@@ -729,21 +910,26 @@ class ReaderWindow(QMainWindow):
             return
 
         for note in notes:
-            page = self._view.page_item(note.page)
-            if page is None:
-                continue
-            item = NoteItem(note, page, self._cfg.ui)
-            if note.translated_text.strip():
-                item.set_text(note.translated_text, "ok")
-            elif note.source_text.strip():
-                item.set_error("上次翻译失败，点「重试」重新翻译")
-            else:
-                item.set_text("", "ok")
-            item.setPos(note.rect[0], page.page_height - note.rect[3])
-            item.sync_note()
-            self._wire_note_item(item)
-            self._notes.append(item)
+            self._add_note_item(note)
+
+    def _add_note_item(self, note: Note, saved: bool = True) -> NoteItem | None:
+        page = self._view.page_item(note.page)
+        if page is None:
+            return None
+        item = NoteItem(note, page, self._cfg.ui)
+        if note.translated_text.strip():
+            item.set_text(note.translated_text, "ok")
+        elif note.source_text.strip():
+            item.set_error("上次翻译失败，点「重试」重新翻译")
+        else:
+            item.set_text("", "ok")
+        item.setPos(note.rect[0], page.page_height - note.rect[3])
+        item.sync_note()
+        self._wire_note_item(item)
+        self._notes.append(item)
+        if saved:
             self._saved_ids.add(note.id)
+        return item
 
     # ---------------------------------------------------------- 荧光笔
     def _load_highlights(self) -> None:
@@ -777,6 +963,195 @@ class ReaderWindow(QMainWindow):
         except Exception:
             log.warning("保存荧光笔失败", exc_info=True)
             self._toast("荧光笔保存失败，请检查论文目录是否可写")
+
+    # ---------------------------------------------------------- 连选浮条
+    def _build_multi_bar(self) -> None:
+        bar = QFrame(self._view.viewport())
+        bar.setObjectName("MultiBar")
+        bar.setStyleSheet(BAR_QSS)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(14, 8, 10, 8)
+        row.setSpacing(6)
+
+        self._bar_label = QLabel("", bar)
+        row.addWidget(self._bar_label)
+
+        self._bar_go = QPushButton("翻译 (Enter)", bar)
+        self._bar_go.setObjectName("Primary")
+        self._bar_go.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bar_go.clicked.connect(self._on_bar_enter)
+        row.addWidget(self._bar_go)
+
+        self._bar_abstract = QPushButton("设为摘要", bar)
+        self._bar_abstract.setObjectName("Ghost")
+        self._bar_abstract.setToolTip("把这几段识别成文字填进论文摘要（不翻译）")
+        self._bar_abstract.clicked.connect(self._on_bar_abstract)
+        row.addWidget(self._bar_abstract)
+
+        self._bar_undo = QPushButton("撤销上框", bar)
+        self._bar_undo.setObjectName("Ghost")
+        self._bar_undo.clicked.connect(lambda: self._view.pop_staged())
+        row.addWidget(self._bar_undo)
+
+        self._bar_clear = QPushButton("清空 (Esc)", bar)
+        self._bar_clear.setObjectName("Ghost")
+        self._bar_clear.clicked.connect(self._on_bar_escape)
+        row.addWidget(self._bar_clear)
+
+        bar.hide()
+        self._bar = bar
+
+    def _update_bar(self) -> None:
+        staged = self._view.staged_count
+        capture = self._abstract_capture
+        visible = staged > 0 or capture
+        if capture:
+            self._bar_label.setText(
+                f"摘要框选：已选 {staged} 段（可跨栏连选）"
+                if staged
+                else "摘要框选：拖框选择摘要文字，可连续框多段"
+            )
+            self._bar_go.setText("识别为摘要 (Enter)")
+            self._bar_clear.setText("取消 (Esc)")
+        else:
+            self._bar_label.setText(f"已选 {staged} 段")
+            self._bar_go.setText("翻译 (Enter)")
+            self._bar_clear.setText("清空 (Esc)")
+        self._bar_go.setEnabled(staged > 0)
+        self._bar_undo.setEnabled(staged > 0)
+        self._bar_abstract.setVisible(not capture)
+        self._bar.setVisible(visible)
+        for shortcut in self._bar_shortcuts:
+            shortcut.setEnabled(visible)
+        if visible:
+            self._place_bar()
+
+    def _place_bar(self) -> None:
+        viewport = self._view.viewport()
+        self._bar.adjustSize()
+        width = self._bar.width()
+        height = self._bar.height()
+        self._bar.move(max(8, (viewport.width() - width) // 2), max(8, viewport.height() - height - 16))
+        self._bar.raise_()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if (
+            obj is self._view.viewport()
+            and event.type() == QEvent.Type.Resize
+            and self._bar.isVisible()
+        ):
+            self._place_bar()
+        return super().eventFilter(obj, event)
+
+    def _on_staged_changed(self, _count: int) -> None:
+        self._update_bar()
+
+    def _on_multi_clicked(self, checked: bool) -> None:
+        if checked:
+            self._set_mode("select")  # 荧光笔模式下连选没意义，切回框选
+            self._toast("连选模式：可连续框选多段（支持跨栏/跨页），选完按 Enter 合并翻译", 3000)
+        self._view.set_multi_mode(checked)
+
+    def _on_multi_mode_changed(self, enabled: bool) -> None:
+        self._act_multi.setChecked(enabled)
+        if not enabled and self._abstract_capture:
+            self._abstract_capture = False
+        self._update_bar()
+
+    def _focus_line_edit(self) -> QLineEdit | None:
+        widget = QApplication.focusWidget()
+        return widget if isinstance(widget, QLineEdit) else None
+
+    def _on_bar_enter(self) -> None:
+        edit = self._focus_line_edit()
+        if edit is not None:  # 输入框有焦点时把回车还给它
+            edit.returnPressed.emit()
+            return
+        self._commit_staged("abstract" if self._abstract_capture else "translate")
+
+    def _on_bar_abstract(self) -> None:
+        self._abstract_draft = ""
+        self._commit_staged("abstract")
+
+    def _on_bar_escape(self) -> None:
+        if self._focus_line_edit() is not None and not self._abstract_capture:
+            return
+        self._abstract_capture = False
+        self._view.set_multi_mode(False)  # 同时丢弃所有暂存选区
+        self._update_bar()
+
+    def _begin_abstract_capture(self, draft: str) -> None:
+        """摘要对话框里点「框选识别」：进入连选态，框完按 Enter 识别并填回。"""
+        if not self._ocr_ready():
+            QTimer.singleShot(0, lambda: self._edit_abstract(prefill=draft))
+            return
+        self._abstract_draft = draft
+        self._set_mode("select")
+        self._view.clear_staged()
+        self._view.set_multi_mode(True)
+        self._abstract_capture = True  # 必须在 set_multi_mode 之后赋值
+        self._update_bar()
+        self._toast("拖框选择摘要文字（双栏可连续框多段），选完按 Enter 识别", 3000)
+
+    # ---------------------------------------------------------- 撤销 / 导出
+    def _push_undo(self, kind: str, payload: object) -> None:
+        self._undo_stack.append((kind, payload))
+        if len(self._undo_stack) > UNDO_LIMIT:
+            del self._undo_stack[0 : len(self._undo_stack) - UNDO_LIMIT]
+
+    def _on_undo(self) -> None:
+        view = self._view
+        if view.has_active_gesture:
+            view.cancel_current()
+            return
+        if view.staged_count:
+            view.pop_staged()
+            return
+        if not self._undo_stack:
+            self._toast("没有可撤销的操作", 1200)
+            return
+
+        kind, payload = self._undo_stack.pop()
+        if kind == "delete_note" and isinstance(payload, Note):
+            if self._add_note_item(payload, saved=False) is not None:
+                self._persist(payload)
+                self._toast("已恢复便签", 1200)
+        elif kind == "erase_strokes":
+            for stroke in payload:  # type: ignore[union-attr]
+                page = view.page_item(stroke.page)
+                if page is not None:
+                    page.highlights.add_stroke(stroke)
+            self._save_highlights()
+            self._toast("已恢复被擦掉的荧光笔", 1200)
+        elif kind == "add_stroke" and isinstance(payload, Stroke):
+            page = view.page_item(payload.page)
+            layer = page.highlights_or_none if page is not None else None
+            if layer is not None:
+                layer.remove_stroke_by_id(payload.id)
+            self._save_highlights()
+            self._toast("已撤销这一笔", 1200)
+
+    def _export_notes(self) -> None:
+        try:
+            notes = self._store.load()
+        except Exception:
+            log.warning("读取便签失败", exc_info=True)
+            notes = []
+        if not notes:
+            self._toast("当前论文还没有便签")
+            return
+        default = str(self._path.with_name(f"{self._path.stem}_便签.md"))
+        target, _ = QFileDialog.getSaveFileName(self, "导出便签", default, "Markdown (*.md)")
+        if not target:
+            return
+        try:
+            text = export_notes_markdown(self._path, load_meta(self._path), notes)
+            atomic_write_text(Path(target), text)
+        except Exception:
+            log.warning("导出便签失败", exc_info=True)
+            self._toast("导出失败，请检查目标位置是否可写")
+            return
+        self._toast(f"已导出 {len(notes)} 条便签", 2000)
 
     # ---------------------------------------------------------- 提示
     def _toast(self, message: str, ms: int = 2200) -> None:

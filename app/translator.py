@@ -94,19 +94,6 @@ class MockProvider:
 
 
 # ---------------------------------------------------------------- 代理
-_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "host.docker.internal")
-
-
-def _append_no_proxy() -> None:
-    """把本机地址写进 NO_PROXY，避免 SDK 从环境变量里捡到代理。"""
-    import os
-
-    no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
-    for host in _LOCAL_HOSTS:
-        if host not in no_proxy:
-            no_proxy = f"{no_proxy},{host}".strip(",")
-    os.environ["NO_PROXY"] = no_proxy
-    os.environ["no_proxy"] = no_proxy
 
 
 class OpenAICompatProvider:
@@ -126,11 +113,10 @@ class OpenAICompatProvider:
 
         # Clash 之类的系统代理会把 127.0.0.1 也劫走，本地模型会报连接失败
         self._proxy = proxy
-        if is_loopback_url(self._base_url):
-            _append_no_proxy()  # 环境里原本就有 HTTPS_PROXY 时也要让本机直连
-            if proxy:
-                self._proxy = ""
-                log.info("本地服务不使用代理：%s", self._base_url)
+        self._http_client = None
+        if is_loopback_url(self._base_url) and proxy:
+            self._proxy = ""
+            log.info("本地服务不使用代理：%s", self._base_url)
 
         if not self._base_url:
             raise ProviderError("尚未填写接口地址，请到设置里选择服务或填写 base_url", False)
@@ -151,27 +137,25 @@ class OpenAICompatProvider:
         self._client = self._build_client(key)
 
     def _build_client(self, key: str):
-        """不自己造 http client。
+        """用 SDK 自带的 DefaultHttpxClient 显式指定代理，不再读写全局环境变量。
 
-        openai 3.x 内部用的是 httpx2，外部再 import httpx 会直接 ModuleNotFoundError；
-        代理通过环境变量交给 SDK 自带的连接池处理，兼容性最好。
+        openai 3.x 内部用 httpx2，外部不能直接 import httpx；DefaultHttpxClient 是官方入口。
+        trust_env=False：忽略系统/环境代理，代理只由配置解析结果（self._proxy）决定。
         """
-        import os
+        from openai import DefaultHttpxClient, OpenAI
 
-        from openai import OpenAI
-
-        proxy = self._proxy
-        if proxy:
-            os.environ["HTTPS_PROXY"] = proxy
-            os.environ["HTTP_PROXY"] = proxy
-            _append_no_proxy()
-            log.info("翻译请求走代理：%s", proxy)
+        if self._proxy:
+            self._http_client = DefaultHttpxClient(proxy=self._proxy, trust_env=False)
+            log.info("翻译请求走代理：%s", self._proxy)
+        else:
+            self._http_client = DefaultHttpxClient(trust_env=False)
 
         return OpenAI(
             api_key=key,
             base_url=self._base_url,
             timeout=self._timeout,
             max_retries=0,  # 重试由本类控制，便于插入取消检查
+            http_client=self._http_client,
         )
 
     # ---------------------------------------------------------- 调用
@@ -240,10 +224,12 @@ class OpenAICompatProvider:
         return result
 
     def close(self) -> None:
-        try:
-            self._client.close()
-        except Exception:
-            pass
+        for closable in (self._client, self._http_client):
+            try:
+                if closable is not None:
+                    closable.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------- 错误映射
@@ -293,7 +279,9 @@ def describe_error(exc: Exception) -> tuple[str, bool]:
 
 def with_abstract(cfg: AppConfig, abstract: str) -> AppConfig:
     """把 abstract 注入 system prompt，不改调用方持有的配置。"""
-    llm = dataclasses.replace(cfg.llm, system_prompt=build_system_prompt(abstract))
+    llm = dataclasses.replace(
+        cfg.llm, system_prompt=build_system_prompt(abstract, template=cfg.llm.system_prompt)
+    )
     return dataclasses.replace(cfg, llm=llm)
 
 
@@ -347,6 +335,7 @@ class TranslationService(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._worker: _TranslateWorker | None = None
+        self._retired: list[_TranslateWorker] = []
         self._next_id = 0
 
     def translate(self, text: str, cfg: AppConfig, abstract: str = "") -> int:
@@ -374,9 +363,11 @@ class TranslationService(QObject):
         return request_id
 
     def cancel(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
+        worker = self._worker
         self._worker = None
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            self._retired.append(worker)  # 留着引用，等线程自己结束
 
     def _on_done(self, request_id: int, text: str) -> None:
         self.finished.emit(request_id, text)
@@ -388,8 +379,15 @@ class TranslationService(QObject):
         sender = self.sender()
         if sender is self._worker:
             self._worker = None
+        elif sender in self._retired:
+            self._retired.remove(sender)  # type: ignore[arg-type]
 
     def shutdown(self) -> None:
+        worker = self._worker
         self.cancel()
-        if self._worker is not None and not self._worker.wait(1500):
-            log.warning("翻译线程未在超时内退出")
+        pending = list(self._retired)
+        if worker is not None and worker not in pending:
+            pending.append(worker)
+        for item in pending:
+            if item.isRunning() and not item.wait(1500):
+                log.warning("翻译线程未在超时内退出")

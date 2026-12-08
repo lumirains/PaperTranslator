@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThread, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -45,6 +45,26 @@ from .ui_theme import COLORS, FONT_FAMILY, ICON_PNG, make_app_icon
 log = logging.getLogger(__name__)
 
 ITEM_HEIGHT = 74
+
+
+class _ScanWorker(QThread):
+    """后台扫盘：论文库变大后不再在主线程上逐个读 JSON。"""
+
+    done = Signal(int, object)
+
+    def __init__(self, generation: int, dirs: list[str], recent: list[str]) -> None:
+        super().__init__()
+        self._generation = generation
+        self._dirs = dirs
+        self._recent = recent
+
+    def run(self) -> None:  # noqa: D401
+        try:
+            entries = scan_papers(self._dirs, self._recent)
+        except Exception:
+            log.exception("扫描论文库失败")
+            entries = None
+        self.done.emit(self._generation, entries)
 
 
 def _title_of(entry: PaperEntry) -> str:
@@ -217,6 +237,8 @@ class HomeWindow(QMainWindow):
         self._quitting = False
         self._all_entries: list[PaperEntry] = []
         self._filter_mode = "all"
+        self._scan_gen = 0
+        self._scan_workers: set[_ScanWorker] = set()
         self._build_ui()
         self.refresh()
 
@@ -288,7 +310,7 @@ class HomeWindow(QMainWindow):
 
         self._btn_refresh = QPushButton("刷新", header)
         self._btn_refresh.setObjectName("Ghost")
-        self._btn_refresh.clicked.connect(self.refresh)
+        self._btn_refresh.clicked.connect(self.refresh_async)
         row.addWidget(self._btn_refresh)
 
         btn_settings = QPushButton("设置", header)
@@ -414,7 +436,28 @@ class HomeWindow(QMainWindow):
         self.refresh()
 
     def refresh(self) -> None:
-        self._all_entries = scan_papers(self._cfg.library.dirs, self._cfg.library.recent)
+        """同步刷新（走侧边文件缓存，初始化和脚本使用）。"""
+        self._scan_gen += 1  # 作废还在跑的异步扫描
+        self._apply_entries(scan_papers(self._cfg.library.dirs, self._cfg.library.recent))
+
+    def refresh_async(self) -> None:
+        """后台扫盘再回主线程更新列表；连续触发只采用最新一次的结果。"""
+        self._scan_gen += 1
+        worker = _ScanWorker(
+            self._scan_gen, list(self._cfg.library.dirs), list(self._cfg.library.recent)
+        )
+        worker.done.connect(self._on_scan_done)
+        worker.finished.connect(lambda w=worker: self._scan_workers.discard(w))
+        self._scan_workers.add(worker)
+        worker.start()
+
+    def _on_scan_done(self, generation: int, entries: object) -> None:
+        if generation != self._scan_gen or entries is None:
+            return
+        self._apply_entries(entries)  # type: ignore[arg-type]
+
+    def _apply_entries(self, entries: list[PaperEntry]) -> None:
+        self._all_entries = entries
 
         dirs = self._cfg.library.dirs
         if dirs:
@@ -483,10 +526,13 @@ class HomeWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
-        self.refresh()
+        self.refresh_async()
 
     def set_quitting(self) -> None:
         self._quitting = True
+        self._scan_gen += 1
+        for worker in list(self._scan_workers):
+            worker.wait(2000)
 
     # ---------------------------------------------------------- 交互
     def _on_item_activated(self, item: QListWidgetItem) -> None:

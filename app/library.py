@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from .notes import count_notes, read_meta_updated_at
+from .notes import count_notes, existing_sidecar, read_meta_updated_at
 
 log = logging.getLogger(__name__)
 
@@ -69,15 +70,49 @@ def _parse_time(text: str) -> datetime | None:
         return None
 
 
+def _mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+# 侧边文件缓存：只有 notes.json / meta.json 的 mtime 或所在目录变了才重新解析 JSON
+_SIDE_CACHE: dict[str, tuple[tuple[str, int, int], int, datetime | None]] = {}
+_SIDE_LOCK = threading.Lock()
+
+
+def _sidecar_info(path: Path) -> tuple[int, datetime | None]:
+    directory = existing_sidecar(path)
+    if directory is None:
+        return 0, None
+    signature = (
+        str(directory),
+        _mtime_ns(directory / "notes.json"),
+        _mtime_ns(directory / "meta.json"),
+    )
+    key = str(path).lower()
+    with _SIDE_LOCK:
+        cached = _SIDE_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return cached[1], cached[2]
+    count = count_notes(path)
+    opened = _parse_time(read_meta_updated_at(path))
+    with _SIDE_LOCK:
+        _SIDE_CACHE[key] = (signature, count, opened)
+    return count, opened
+
+
 def _build(path: Path) -> PaperEntry:
     try:
         mtime = path.stat().st_mtime
     except OSError:
         mtime = 0.0
+    count, opened = _sidecar_info(path)
     return PaperEntry(
         path=path,
-        note_count=count_notes(path),
-        opened_at=_parse_time(read_meta_updated_at(path)),
+        note_count=count,
+        opened_at=opened,
         mtime=mtime,
     )
 

@@ -170,8 +170,11 @@ class HighlightLayer(QGraphicsItem):
         self._paths.pop(stroke.id, None)
         self.update()
 
-    def erase_at(self, point: QPointF, radius: float) -> bool:
-        """命中即整笔删除，一次最多删一笔（拖动时由调用方循环）。"""
+    def erase_at(self, point: QPointF, radius: float) -> Stroke | None:
+        """命中即整笔删除，一次最多删一笔（拖动时由调用方循环）。
+
+        返回被删除的笔画（真值），没命中返回 None，供撤销栈记录。
+        """
         for index, stroke in enumerate(self._strokes):
             if stroke is self._live:
                 continue
@@ -180,8 +183,18 @@ class HighlightLayer(QGraphicsItem):
                 del self._strokes[index]
                 self._paths.pop(stroke.id, None)
                 self.update()
-                return True
-        return False
+                return stroke
+        return None
+
+    def remove_stroke_by_id(self, stroke_id: str) -> Stroke | None:
+        """按 id 删一笔（撤销刚画的笔画用）。"""
+        for index, stroke in enumerate(self._strokes):
+            if stroke.id == stroke_id and stroke is not self._live:
+                del self._strokes[index]
+                self._paths.pop(stroke.id, None)
+                self.update()
+                return stroke
+        return None
 
     # ---------------------------------------------------------- 绘制
     def _dirty(self, point: QPointF, width: float) -> None:

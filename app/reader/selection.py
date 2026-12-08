@@ -41,6 +41,7 @@ class SelectionOverlay(QGraphicsItem):
     def __init__(self, parent: QGraphicsItem) -> None:
         super().__init__(parent)
         self._rect = QRectF()
+        self._badge = ""
         self.setZValue(100.0)
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
@@ -52,11 +53,19 @@ class SelectionOverlay(QGraphicsItem):
         self._rect = QRectF(rect)
         self.update()
 
+    def set_badge(self, text: str) -> None:
+        """多段连选时在选区左上角显示编号，标明拼接顺序。"""
+        self._badge = str(text or "")
+        self.update()
+
     def clear(self) -> None:
+        self._badge = ""
         self.set_rect(QRectF())
 
     def boundingRect(self) -> QRectF:  # noqa: N802
-        return self._rect.adjusted(-5.0, -5.0, 5.0, 5.0)
+        return self._rect.adjusted(-5.0, -5.0, 5.0, 5.0).united(
+            self._rect.adjusted(-5.0, -24.0, 24.0, 5.0)
+        )
 
     def paint(self, painter: QPainter, option, widget=None) -> None:  # noqa: N802
         if self._rect.isNull() or self._rect.width() <= 0 or self._rect.height() <= 0:
@@ -80,6 +89,20 @@ class SelectionOverlay(QGraphicsItem):
             (self._rect.right(), self._rect.bottom()),
         ):
             painter.drawEllipse(QPointF(x, y), handle, handle)
+
+        if self._badge:
+            badge = QRectF(self._rect.left() - 2.0, self._rect.top() - 20.0, 18.0, 18.0)
+            if badge.top() < self.parentItem().boundingRect().top():
+                badge.moveTop(self._rect.top() + 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(SELECTION_BORDER)
+            painter.drawRoundedRect(badge, 6.0, 6.0)
+            font = painter.font()
+            font.setPixelSize(11)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(SELECTION_HANDLE_BG)
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, self._badge)
 
 
 def clamp_point(rect: QRectF, point: QPointF) -> QPointF:

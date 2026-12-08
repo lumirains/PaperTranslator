@@ -4,243 +4,35 @@
 - 场景坐标 = PDF 点（1pt = 1/72 inch），每个 PageItem 的局部原点在**页面左上角**，
   与 Qt 一致，所以这里可以放心用 `x()/y()/width()/height()`。
 - 只有写进 notes.json 的矩形才用 PDF 左下原点，转换集中在 `to_pdf_rect()` / `pdf_rect_to_local()`。
+
+渲染后端（pdfium 串行、LCD 文字、选区渲染）在 renderer.py，这里重新导出以保持旧的导入路径。
 """
 
 from __future__ import annotations
 
 import logging
-import threading
-from pathlib import Path
 
-from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject
 
 from .highlight_item import HighlightLayer
+from .renderer import (  # noqa: F401  重新导出
+    MAX_RENDER_SCALE,
+    MIN_RENDER_SCALE,
+    PDFIUM_LOCK,
+    REGION_DPI,
+    REGION_PAD,
+    PageRenderer,
+    read_page_sizes,
+    render_region,
+)
 
 log = logging.getLogger(__name__)
 
 PAGE_BG = QColor("#FFFFFF")
 PAGE_BORDER = QColor("#E8DFCC")
 PAGE_HINT = QColor("#9A8F7B")
-
-# 渲染上限：高倍率只渲染可见页（见 ReaderView._update_pages），
-# 6x 时 Letter 页面约 3672×4752（约 70MB），单页可接受
-MAX_RENDER_SCALE = 6.0
-MIN_RENDER_SCALE = 0.4
-
-# pdfium 不是可以随便多线程并发的库：主线程读页尺寸、后台线程渲染、
-# 选区渲染三处会撞车，实测会 FPDF_LoadPage 越界崩溃，所以统一串行。
-PDFIUM_LOCK = threading.Lock()
-
-
-def read_page_sizes(pdf_path: str | Path) -> list[tuple[float, float]]:
-    """一次性读出每页尺寸（pt），已包含 /Rotate 的影响。"""
-    import pypdfium2 as pdfium
-
-    with PDFIUM_LOCK:
-        document = pdfium.PdfDocument(str(pdf_path))
-        try:
-            sizes: list[tuple[float, float]] = []
-            for index in range(len(document)):
-                width, height = document[index].get_size()
-                sizes.append((float(width), float(height)))
-            return sizes
-        finally:
-            document.close()
-
-
-REGION_DPI = 200.0
-REGION_PAD = 2.0  # 选区向外扩一点，避免裁掉字头字尾
-
-
-def render_region(
-    pdf_path: str | Path,
-    page_index: int,
-    rect_pdf: tuple[float, float, float, float],
-    dpi: float = REGION_DPI,
-    pad: float = REGION_PAD,
-):
-    """按 PDF 坐标渲染一块区域，返回 RGB ndarray。
-
-    rect_pdf 用左下原点（left, bottom, right, top）。区域小的时候整页渲染再裁切
-    仍然是几十毫秒，换来的是不依赖屏幕 DPI、不受窗口遮挡影响。
-    """
-    import numpy as np
-    import pypdfium2 as pdfium
-
-    scale = max(0.5, float(dpi) / 72.0)
-    with PDFIUM_LOCK:
-        document = pdfium.PdfDocument(str(pdf_path))
-        try:
-            page = document[page_index]
-            page_width, page_height = page.get_size()
-            bitmap = page.render(scale=scale)
-            try:
-                raw = bitmap.to_numpy()
-                if raw.ndim != 3 or raw.shape[2] < 3:
-                    raise ValueError("位图格式不受支持")
-                pixels = np.array(raw[:, :, :3], copy=True)  # 位图关闭后仍要能用
-            finally:
-                bitmap.close()
-        finally:
-            document.close()
-
-    left, bottom, right, top = rect_pdf
-    left = max(0.0, left - pad)
-    right = min(float(page_width), right + pad)
-    bottom = max(0.0, bottom - pad)
-    top = min(float(page_height), top + pad)
-    if right <= left or top <= bottom:
-        raise ValueError("选区为空")
-
-    x0 = max(0, int(round(left * scale)))
-    x1 = min(pixels.shape[1], int(round(right * scale)))
-    y0 = max(0, int(round((page_height - top) * scale)))
-    y1 = min(pixels.shape[0], int(round((page_height - bottom) * scale)))
-    if x1 <= x0 or y1 <= y0:
-        raise ValueError("选区太小")
-
-    return np.ascontiguousarray(pixels[y0:y1, x0:x1])
-
-
-class _RenderSignals(QObject):
-    done = Signal(int, int, object, float)  # request_id, page_index, QImage, scale
-    failed = Signal(int, int, str)
-
-
-class _RenderTask(QRunnable):
-    """在后台线程渲染单页。每个任务自己开一份文档句柄，避免共享状态。"""
-
-    def __init__(self, pdf_path: Path, page_index: int, request_id: int, scale: float) -> None:
-        super().__init__()
-        self.signals = _RenderSignals()
-        self._path = pdf_path
-        self._page_index = page_index
-        self._request_id = request_id
-        self._scale = scale
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        """排队中的任务作废（正在跑的拦不住，渲完会被请求号判旧丢弃）。"""
-        self._cancelled = True
-
-    def run(self) -> None:  # noqa: D401
-        if self._cancelled:
-            return
-        try:
-            if not self._path.exists():
-                raise FileNotFoundError(f"文件已不存在：{self._path.name}")
-
-            import numpy as np
-            import pypdfium2 as pdfium
-
-            with PDFIUM_LOCK:
-                document = pdfium.PdfDocument(str(self._path))
-                try:
-                    bitmap = document[self._page_index].render(scale=self._scale)
-                    try:
-                        # to_numpy() 返回的数组引用位图缓冲区，必须在 bitmap.close() 之前
-                        # 就把像素拷贝进 QImage，否则是 use-after-free。
-                        array = bitmap.to_numpy()
-                        if array.ndim != 3 or array.shape[2] < 3:
-                            raise ValueError("位图格式不受支持")
-                        if not array.flags.c_contiguous:
-                            array = np.ascontiguousarray(array)
-                        height, width = array.shape[:2]
-                        image = QImage(
-                            array.data,
-                            width,
-                            height,
-                            int(array.strides[0]),
-                            QImage.Format.Format_RGB888,
-                        ).copy()
-                    finally:
-                        bitmap.close()
-                finally:
-                    document.close()
-
-            self._emit(self.signals.done, self._request_id, self._page_index, image, self._scale)
-        except Exception as exc:  # 单页失败不应该拖垮整个阅读器
-            log.warning("页面渲染失败：第 %d 页：%s", self._page_index + 1, exc)
-            self._emit(self.signals.failed, self._request_id, self._page_index, str(exc))
-
-    @staticmethod
-    def _emit(signal, *args) -> None:
-        """窗口已经关掉时信号可能已失效，这里只吞掉这一种情况。"""
-        try:
-            signal.emit(*args)
-        except RuntimeError:
-            pass
-
-
-class PageRenderer(QObject):
-    """串行渲染队列：同一时刻只有一个任务，旧结果由请求号丢弃。"""
-
-    rendered = Signal(int, int, object, float)  # request_id, page_index, QImage, scale
-    failed = Signal(int, str)
-
-    def __init__(self, pdf_path: str | Path, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._path = Path(pdf_path)
-        self._pool = QThreadPool(self)
-        self._pool.setMaxThreadCount(1)
-        self._seq = 0
-        self._closed = False
-        self._inflight: dict[int, tuple[int, float]] = {}
-        self._tasks: dict[int, _RenderTask] = {}
-
-    def request(self, page_index: int, scale: float) -> int:
-        if self._closed:
-            return -1
-        scale = max(MIN_RENDER_SCALE, min(MAX_RENDER_SCALE, scale))
-        existing = self._inflight.get(page_index)
-        if existing is not None:
-            rid, running_scale = existing
-            if abs(running_scale - scale) <= max(0.05, running_scale * 0.12):
-                return rid
-
-        self._seq += 1
-        request_id = self._seq
-        task = _RenderTask(self._path, page_index, request_id, scale)
-        task.setAutoDelete(False)  # Python 侧持有引用，任务结束再释放
-        task.signals.done.connect(self._on_done)
-        task.signals.failed.connect(self._on_failed)
-        # 同一页排队的旧任务直接作废：串行队列始终优先渲最新倍率；
-        # 正在跑的那个拦不住（已过启动检查），渲完会被请求号判旧丢弃。
-        for old_rid, old_task in list(self._tasks.items()):
-            if old_task._page_index == page_index:
-                old_task.cancel()
-                self._tasks.pop(old_rid, None)
-        self._inflight[page_index] = (request_id, scale)
-        self._tasks[request_id] = task
-        self._pool.start(task)
-        return request_id
-
-    def shutdown(self) -> None:
-        """先等正在跑的任务结束，再放掉引用；否则任务线程会用到已销毁的信号对象。"""
-        if self._closed:
-            return
-        self._closed = True
-        self._pool.clear()
-        self._pool.waitForDone(3000)
-        self._inflight.clear()
-        self._tasks.clear()
-
-    # ---------------------------------------------------------- 内部
-    def _on_done(self, request_id: int, page_index: int, image: object, scale: float) -> None:
-        self._finish(request_id, page_index)
-        self.rendered.emit(request_id, page_index, image, scale)
-
-    def _on_failed(self, request_id: int, page_index: int, message: str) -> None:
-        self._finish(request_id, page_index)
-        self.failed.emit(page_index, message)
-
-    def _finish(self, request_id: int, page_index: int) -> None:
-        self._tasks.pop(request_id, None)
-        current = self._inflight.get(page_index)
-        if current is not None and current[0] == request_id:
-            self._inflight.pop(page_index, None)
 
 
 class PageItem(QGraphicsObject):
@@ -359,12 +151,53 @@ class PageItem(QGraphicsObject):
         return self._render_scale
 
     # ---------------------------------------------------------- 绘制
+    def _paint_pixel_aligned(self, painter: QPainter, rect: QRectF) -> bool:
+        """位图尺寸与屏幕物理像素一致时，按整数像素 1:1 贴图。
+
+        页面在场景里的起点和宽高几乎总是小数像素，直接缩放贴图会触发双线性
+        插值，把 1px 的细笔画抹成两像素灰边（发糊的主因）。这里把起点吸附到整数物理像素，
+        关掉插值。缩放过渡期或离屏缩略图尺寸不匹配时返回 False，走平滑缩放。
+        """
+        pixmap = self._pixmap
+        if pixmap is None:
+            return False
+        world = painter.worldTransform()
+        if (
+            abs(world.m12()) > 1e-6
+            or abs(world.m21()) > 1e-6
+            or world.m11() <= 0
+            or world.m22() <= 0
+        ):
+            return False
+        device = painter.device()
+        dpr = float(device.devicePixelRatioF()) if device is not None else 1.0
+        dpr = max(1.0, dpr)
+        phys_w = rect.width() * world.m11() * dpr
+        phys_h = rect.height() * world.m22() * dpr
+        if abs(pixmap.width() - phys_w) > 1.5 or abs(pixmap.height() - phys_h) > 1.5:
+            return False
+
+        origin = world.map(QPointF(0.0, 0.0))
+        left = round(origin.x() * dpr) / dpr
+        top = round(origin.y() * dpr) / dpr
+        painter.save()
+        painter.setWorldTransform(QTransform(), False)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        painter.drawPixmap(
+            QRectF(left, top, pixmap.width() / dpr, pixmap.height() / dpr),
+            pixmap,
+            QRectF(0.0, 0.0, float(pixmap.width()), float(pixmap.height())),
+        )
+        painter.restore()
+        return True
+
     def paint(self, painter: QPainter, option, widget=None) -> None:  # noqa: N802
         rect = self.boundingRect()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         if self._pixmap is not None and not self._pixmap.isNull():
-            painter.drawPixmap(rect, self._pixmap, QRectF(self._pixmap.rect()))
+            if not self._paint_pixel_aligned(painter, rect):
+                painter.drawPixmap(rect, self._pixmap, QRectF(self._pixmap.rect()))
             painter.setPen(QPen(PAGE_BORDER, 1.0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))

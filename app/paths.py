@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import shutil
 from pathlib import Path
 
@@ -57,6 +58,29 @@ LOGS_DIR: Path = APP_DIR / "logs"
 CACHE_DIR: Path = APP_DIR / "cache"
 # 论文目录只读时的便签回退位置
 FALLBACK_NOTES_DIR: Path = APP_DIR / "notes"
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> Path:
+    """先写同目录临时文件再 os.replace，崩溃或断电不会留下写一半的 JSON。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        with open(tmp, "w", encoding=encoding, newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def ensure_dirs() -> None:

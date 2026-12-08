@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .paths import APP_DIR, CONFIG_PATH
+from .paths import APP_DIR, CONFIG_PATH, atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +32,7 @@ PROMPT_TASK = (
 )
 
 
-def build_system_prompt(abstract: str = "") -> str:
-    """摘要为空时省略摘要段，其余结构固定。"""
+def _default_prompt(abstract: str = "") -> str:
     parts = [PROMPT_INTRO]
     text = (abstract or "").strip()
     if text:
@@ -42,7 +41,24 @@ def build_system_prompt(abstract: str = "") -> str:
     return "\n\n".join(parts)
 
 
-DEFAULT_SYSTEM_PROMPT = build_system_prompt()
+DEFAULT_SYSTEM_PROMPT = _default_prompt()
+
+
+def build_system_prompt(abstract: str = "", template: str = "") -> str:
+    """摘要为空时省略摘要段，其余结构固定。
+
+    template 为空或等于默认提示词时用内置结构；用户自定义了提示词时：
+    含 `{abstract}` 占位符就替换，不含则把摘要追加在末尾。
+    """
+    text = (abstract or "").strip()
+    custom = (template or "").strip()
+    if not custom or custom == DEFAULT_SYSTEM_PROMPT.strip():
+        return _default_prompt(text)
+    if "{abstract}" in custom:
+        return custom.replace("{abstract}", text)
+    if text:
+        return f"{custom}\n\n【论文摘要】\n{text}"
+    return custom
 
 # provider 预设：用户只需选一个，base_url 与 model 自动填充，仍可手改
 PROVIDER_PRESETS: dict[str, dict[str, str]] = {
@@ -277,11 +293,7 @@ def load_config(path: Path | None = None) -> AppConfig:
 
 def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
     p = path or CONFIG_PATH
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(
-        json.dumps(dataclasses.asdict(cfg), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    atomic_write_text(p, json.dumps(dataclasses.asdict(cfg), ensure_ascii=False, indent=2))
     log.info("配置已保存：%s", p)
     return p
 

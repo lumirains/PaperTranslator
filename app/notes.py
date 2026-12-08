@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .paths import FALLBACK_NOTES_DIR
+from .paths import FALLBACK_NOTES_DIR, atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -117,10 +117,7 @@ def save_meta(meta: PaperMeta) -> Path:
     directory = sidecar_dir(meta.pdf)
     meta.updated_at = _now()
     target = directory / "meta.json"
-    target.write_text(
-        json.dumps(asdict(meta), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    atomic_write_text(target, json.dumps(asdict(meta), ensure_ascii=False, indent=2))
     return target
 
 
@@ -220,16 +217,14 @@ class NoteStore:
         return notes
 
     def save(self, notes: list[Note]) -> Path:
-        target = self.json_path
-        target.parent.mkdir(parents=True, exist_ok=True)
+        # 写入走 sidecar_dir：论文目录只读时才会真正回退到数据目录
+        target = self.directory / "notes.json"
         payload = {
             "pdf": str(self._pdf),
             "updated_at": _now(),
             "notes": [note.to_raw() for note in notes],
         }
-        target.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2))
         return target
 
     # ---------------------------------------------------------- 增删改
@@ -250,6 +245,8 @@ class NoteStore:
             if current.id == note.id:
                 notes[index] = note
                 break
+        else:
+            notes.append(note)
         self.save(notes)
         return notes
 
@@ -282,6 +279,31 @@ def read_meta_updated_at(pdf_path: str | Path) -> str:
     except Exception:
         return ""
     return str(raw.get("updated_at", ""))
+
+
+def export_notes_markdown(pdf_path: str | Path, meta: PaperMeta, notes: list[Note]) -> str:
+    """把一篇论文的便签导出成 Markdown：摘要 + 按页分组的译文与原文。"""
+    from .ocr_engine import flatten_text
+
+    lines: list[str] = [f"# {Path(pdf_path).stem}", ""]
+    abstract = (meta.abstract or "").strip()
+    if abstract:
+        lines += ["## 摘要", "", abstract, ""]
+
+    current_page = -1
+    for note in sorted(notes, key=lambda n: (n.page, -n.rect[3], n.rect[0])):
+        if note.page != current_page:
+            current_page = note.page
+            lines += [f"## 第 {note.page + 1} 页", ""]
+        translated = (note.translated_text or "").strip()
+        source = flatten_text(note.source_text)
+        if translated:
+            lines += [translated, ""]
+        elif source:
+            lines += ["（翻译缺失）", ""]
+        if source:
+            lines += [f"> 原文：{source}", ""]
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def open_folder(path: Path) -> None:

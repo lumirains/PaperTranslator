@@ -26,8 +26,10 @@ class TextEditDialog(QDialog):
         hint: str,
         text: str,
         parent: QWidget | None = None,
+        extra_action: str = "",
     ) -> None:
         super().__init__(parent)
+        self.extra_triggered = False
         self.setWindowTitle(title)
         self.setWindowIcon(make_app_icon())
         self.setModal(True)
@@ -68,6 +70,12 @@ class TextEditDialog(QDialog):
         layout.addWidget(self._edit, 1)
 
         footer = QHBoxLayout()
+        if extra_action:
+            btn_extra = QPushButton(extra_action, self)
+            btn_extra.setObjectName("Ghost")
+            btn_extra.setToolTip("关闭对话框，在论文上框选文字识别后填回")
+            btn_extra.clicked.connect(self._on_extra)
+            footer.addWidget(btn_extra)
         footer.addStretch(1)
         btn_cancel = QPushButton("取消", self)
         btn_cancel.setObjectName("Ghost")
@@ -84,6 +92,24 @@ class TextEditDialog(QDialog):
 
     def text(self) -> str:
         return self._edit.toPlainText()
+
+    def _on_extra(self) -> None:
+        self.extra_triggered = True
+        self.reject()
+
+    @classmethod
+    def get_text_or_action(
+        cls,
+        parent: QWidget | None,
+        title: str,
+        hint: str,
+        text: str,
+        extra_action: str = "",
+    ) -> tuple[str, bool, bool]:
+        """返回 (文本, 是否保存, 是否点了附加按钮)。点附加按钮时文本为当前草稿。"""
+        dialog = cls(title, hint, text, parent, extra_action=extra_action)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        return dialog.text(), accepted, dialog.extra_triggered
 
     @classmethod
     def get_text(

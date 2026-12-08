@@ -133,11 +133,11 @@ class AppController(QObject):
                 save_config(self._cfg)
             except Exception:
                 log.warning("记录最近打开失败", exc_info=True)
-        self._home.refresh()
+        self._home.refresh_async()
 
     def _on_reader_closed(self, key: str, _path: str) -> None:
         self._readers.pop(key, None)
-        self._home.refresh()
+        self._home.refresh_async()
 
     # ---------------------------------------------------------- 窗口
     def show_home(self) -> None:

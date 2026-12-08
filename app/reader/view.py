@@ -33,6 +33,12 @@ class ReaderView(QGraphicsView):
     selection_finished = Signal(object)  # Selection
     mode_changed = Signal(str)  # select / highlight
     highlights_changed = Signal(int)  # 笔画增删后回传页码，调用方负责落盘
+    stroke_added = Signal(object)  # 刚画完的 Stroke（供撤销栈）
+    strokes_erased = Signal(list)  # 一次右键拖动擦掉的所有 Stroke
+    staged_changed = Signal(int)  # 多段连选已暂存的选区数
+    multi_mode_changed = Signal(bool)
+    region_rendered = Signal(int, object)  # region_id, RGB ndarray
+    region_failed = Signal(int, str)
 
     MIN_SCALE = 0.25
     MAX_SCALE = 4.0
@@ -75,6 +81,10 @@ class ReaderView(QGraphicsView):
         self._sel_page: PageItem | None = None
         self._sel_origin = QPointF()
         self._sel_overlay: SelectionOverlay | None = None
+        self._multi_mode = False
+        self._staged: list[tuple[Selection, SelectionOverlay]] = []
+        self._job_overlays: dict[int, list[SelectionOverlay]] = {}
+        self._erased: list = []
 
         self._mode = MODE_SELECT
         self._hl_color = "#F2C94C"
@@ -183,6 +193,8 @@ class ReaderView(QGraphicsView):
         self._renderer = PageRenderer(pdf_path, self)
         self._renderer.rendered.connect(self._on_rendered)
         self._renderer.failed.connect(self._on_render_failed)
+        self._renderer.region_rendered.connect(self.region_rendered)
+        self._renderer.region_failed.connect(self.region_failed)
 
         max_width = max(width for width, _height in page_sizes)
         scene_width = max_width + 2 * self.MARGIN
@@ -202,6 +214,14 @@ class ReaderView(QGraphicsView):
         self._page_index = -1
         self._schedule_update(0)
 
+    def request_region(
+        self, page_index: int, rect_pdf: tuple[float, float, float, float], dpi: float = 200.0
+    ) -> int:
+        """异步渲染选区（不卡主线程），没有渲染器时返回 -1。"""
+        if self._renderer is None:
+            return -1
+        return self._renderer.request_region(page_index, rect_pdf, dpi)
+
     def set_render_dpi(self, dpi: float) -> None:
         self._dpi_scale = max(0.5, min(MAX_RENDER_SCALE, float(dpi) / 72.0))
         self._schedule_update(0)
@@ -217,6 +237,9 @@ class ReaderView(QGraphicsView):
         self._selecting = False
         self._sel_page = None
         self._sel_overlay = None
+        self._staged.clear()
+        self._job_overlays.clear()
+        self._multi_mode = False
         self._stroke_page = None
         self._erasing = False
         self._erase_pages.clear()
@@ -375,14 +398,12 @@ class ReaderView(QGraphicsView):
     def _render_scale_target(self) -> float:
         """目标渲染倍率。
 
-        - 放大时按屏幕实际像素 1:1 渲染（300% 就是 3 倍，400% 就是 4 倍），
-          不再用固定 3.0 上限把位图拉糊；
-        - 只有在缩小显示时才超采样（render_dpi），让缩略小字更锐利。
+        - 全部倍率都按屏幕物理像素 1:1 渲染（300% 就是 3 倍），配合 PageItem 的整数像素贴图
+          和 PDFium LCD 子像素文字，文字不再被插值抹糊；
+        - 不再在缩小时额外超采样（那会造成 99% 比 101% 更清晰的断层）。
         """
         dpr = max(1.0, float(self.devicePixelRatioF()))
         target = self.scale_factor() * dpr
-        if target < 1.0:
-            target *= self._dpi_scale
         return max(MIN_RENDER_SCALE, min(MAX_RENDER_SCALE, target))
 
     def _schedule_update(self, delay_ms: int = 40) -> None:
@@ -444,7 +465,7 @@ class ReaderView(QGraphicsView):
                 continue
             if not item.has_bitmap:
                 continue
-            if abs(item.render_scale - scale) > max(0.02, scale * 0.02):
+            if abs(item.render_scale - scale) > max(0.005, scale * 0.005):
                 request_id = self._renderer.request(item.page_index, scale)
                 item.begin_render(request_id, scale)
 
@@ -456,7 +477,7 @@ class ReaderView(QGraphicsView):
         # 渲完仍与目标倍率有偏差（连续缩放期间目标已变，或请求被合并）→ 立即再来一轮，
         # 直到可见页与屏幕像素 1:1。每轮都会走 begin_render 登记新请求号，结果不会被丢弃。
         target = self._render_scale_target()
-        if item.has_bitmap and abs(item.render_scale - target) > max(0.02, target * 0.02):
+        if item.has_bitmap and abs(item.render_scale - target) > max(0.005, target * 0.005):
             viewport = self.mapToScene(self.viewport().rect()).boundingRect()
             rect = item.sceneBoundingRect()
             if rect.bottom() >= viewport.top() and rect.top() <= viewport.bottom():
@@ -483,6 +504,13 @@ class ReaderView(QGraphicsView):
             node = node.parentItem()
         return False
 
+    def _discard_overlay(self, overlay: SelectionOverlay | None) -> None:
+        if overlay is None:
+            return
+        overlay.setParentItem(None)
+        if overlay.scene() is not None:
+            overlay.scene().removeItem(overlay)
+
     def _start_selection(self, page: PageItem, scene_pos: QPointF) -> None:
         self._stop_scroll()
         self._scene.clearSelection()  # 点页面空白处取消便签选中
@@ -490,13 +518,9 @@ class ReaderView(QGraphicsView):
         self._sel_page = page
         self._sel_origin = clamp_point(page.sceneBoundingRect(), scene_pos)
 
-        if self._sel_overlay is not None and self._sel_overlay.parentItem() is not page:
-            self._sel_overlay.setParentItem(None)
-            if self._sel_overlay.scene() is not None:
-                self.scene().removeItem(self._sel_overlay)
-            self._sel_overlay = None
-        if self._sel_overlay is None:
-            self._sel_overlay = SelectionOverlay(page)
+        # 每次拖选都用独立的选区框：多段暂存和并发翻译任务各自持有自己的框，互不清除
+        self._discard_overlay(self._sel_overlay)
+        self._sel_overlay = SelectionOverlay(page)
         self._sel_overlay.clear()
 
     def _update_selection(self, scene_pos: QPointF) -> None:
@@ -525,7 +549,8 @@ class ReaderView(QGraphicsView):
         local = overlay.rect()
         scale = max(0.0001, self.scale_factor())
         if local.width() * scale < 12.0 or local.height() * scale < 12.0:
-            overlay.clear()
+            self._discard_overlay(overlay)
+            self._sel_overlay = None
             return
 
         selection = Selection(
@@ -533,16 +558,84 @@ class ReaderView(QGraphicsView):
             rect_local=QRectF(local),
             rect_pdf=page.to_pdf_rect(local),
         )
+        if self._multi_mode:
+            # 连选：暂存并编号，之后不用继续按 Shift，可翻页/跨栏再框
+            overlay.set_badge(str(len(self._staged) + 1))
+            self._staged.append((selection, overlay))
+            self._sel_overlay = None
+            self.staged_changed.emit(len(self._staged))
+            return
         self.selection_finished.emit(selection)
 
     def clear_selection(self) -> None:
-        if self._sel_overlay is not None:
-            self._sel_overlay.clear()
+        """清掉当前还没交给任务的选区框（已交给任务的用 clear_job_selection）。"""
+        self._discard_overlay(self._sel_overlay)
+        self._sel_overlay = None
 
     def cancel_selection(self) -> None:
         self._selecting = False
         self._sel_page = None
         self.clear_selection()
+
+    # ---------------------------------------------------------- 多段连选
+    @property
+    def is_multi_mode(self) -> bool:
+        return self._multi_mode
+
+    @property
+    def staged_count(self) -> int:
+        return len(self._staged)
+
+    def staged_selections(self) -> list[Selection]:
+        return [selection for selection, _overlay in self._staged]
+
+    def set_multi_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._multi_mode:
+            return
+        self._multi_mode = enabled
+        if not enabled:
+            self.clear_staged()
+        self.multi_mode_changed.emit(enabled)
+
+    def pop_staged(self) -> bool:
+        """撤销最后一次暂存的框。"""
+        if not self._staged:
+            return False
+        _selection, overlay = self._staged.pop()
+        self._discard_overlay(overlay)
+        self.staged_changed.emit(len(self._staged))
+        return True
+
+    def clear_staged(self) -> None:
+        """丢弃所有暂存选区（不改变连选开关）。"""
+        had = bool(self._staged)
+        for _selection, overlay in self._staged:
+            self._discard_overlay(overlay)
+        self._staged = []
+        if had:
+            self.staged_changed.emit(0)
+
+    def take_staged_for_job(self, job_id: int) -> list[Selection]:
+        """把暂存选区连同它们的框交给一个任务，并退出连选态。"""
+        selections = [selection for selection, _overlay in self._staged]
+        overlays = [overlay for _selection, overlay in self._staged]
+        self._staged = []
+        if overlays:
+            self._job_overlays.setdefault(job_id, []).extend(overlays)
+        self.staged_changed.emit(0)
+        self.set_multi_mode(False)
+        return selections
+
+    def attach_selection_to_job(self, job_id: int) -> None:
+        """单段框选：把刚画好的框交给任务，后续框选不会把它清掉。"""
+        if self._sel_overlay is not None:
+            self._job_overlays.setdefault(job_id, []).append(self._sel_overlay)
+            self._sel_overlay = None
+
+    def clear_job_selection(self, job_id: int) -> None:
+        for overlay in self._job_overlays.pop(job_id, []):
+            self._discard_overlay(overlay)
 
     # ---------------------------------------------------------- 荧光笔
     def _local_point(self, page: PageItem, scene_pos: QPointF) -> QPointF:
@@ -570,8 +663,10 @@ class ReaderView(QGraphicsView):
         self._stroke_page = None
         if page is None:
             return
-        page.highlights.finish_stroke()
+        stroke = page.highlights.finish_stroke()
         self.highlights_changed.emit(page.page_index)
+        if stroke is not None:
+            self.stroke_added.emit(stroke)
 
     def _cancel_stroke(self) -> None:
         page = self._stroke_page
@@ -590,19 +685,31 @@ class ReaderView(QGraphicsView):
         # 缩放越小，屏幕上的命中范围相对越大，否则 25% 时根本点不中
         radius = max(3.0, 8.0 / max(0.25, self.scale_factor()))
         removed = False
-        while page.highlights.erase_at(local, radius):
+        while True:
+            stroke = page.highlights.erase_at(local, radius)
+            if stroke is None:
+                break
             removed = True
+            self._erased.append(stroke)
         if removed:
             self._erase_pages.add(page.page_index)
         return removed
 
     def _end_erase(self) -> None:
         pages = sorted(self._erase_pages)
+        erased = list(self._erased)
+        self._erased.clear()
         self._erase_pages.clear()
         self._erasing = False
         self._apply_cursor()
         for index in pages:
             self.highlights_changed.emit(index)
+        if erased:
+            self.strokes_erased.emit(erased)
+
+    @property
+    def has_active_gesture(self) -> bool:
+        return self._selecting or self._stroke_page is not None or self._erasing
 
     def cancel_current(self) -> None:
         """Ctrl+Z：取消正在画的笔画 / 正在擦的动作 / 正在拖的框选。"""
@@ -670,6 +777,8 @@ class ReaderView(QGraphicsView):
                 scene_pos = self.mapToScene(view_pos)
                 page = self._page_at(scene_pos)
                 if page is not None:
+                    if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                        self.set_multi_mode(True)  # Shift+框选 = 进入连选
                     self._start_selection(page, scene_pos)
                     event.accept()
                     return
@@ -746,3 +855,8 @@ class ReaderView(QGraphicsView):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._schedule_update(0)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        # 独立使用 ReaderView 关闭时也能停掉后台渲染线程，避免退出时触发 QThread 销毁报错
+        self.close_document()
+        super().closeEvent(event)
