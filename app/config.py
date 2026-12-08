@@ -148,15 +148,38 @@ class LLMConfig:
 
 @dataclass
 class LibraryConfig:
-    """论文库：扫描目录 + 最近打开。"""
+    """论文库：扫描目录 + 最近打开 + 从列表隐藏的论文。"""
 
     dirs: list[str] = field(default_factory=list)
     recent: list[str] = field(default_factory=list)
+    hidden: list[str] = field(default_factory=list)
+
+    @staticmethod
+    def _norm(path: str | Path) -> set[str]:
+        raw = str(path).strip()
+        keys = {raw.lower()} if raw else set()
+        try:
+            keys.add(str(Path(raw).resolve()).lower())
+        except OSError:
+            pass
+        return keys
 
     def remember(self, path: str | Path, limit: int = 30) -> None:
         target = str(path)
-        others = [p for p in self.recent if p.lower() != target.lower()]
+        keys = self._norm(target)
+        others = [p for p in self.recent if not (self._norm(p) & keys)]
         self.recent = [target, *others][:limit]
+        # 重新打开曾经移除过的论文时，自动取消隐藏
+        if self.hidden:
+            self.hidden = [p for p in self.hidden if not (self._norm(p) & keys)]
+
+    def remove(self, path: str | Path, hide: bool = False) -> None:
+        """从最近打开中移除；若来自扫描目录则记入 hidden，避免刷新又扫回来。"""
+        target = str(path)
+        keys = self._norm(target)
+        self.recent = [p for p in self.recent if not (self._norm(p) & keys)]
+        if hide and not any(self._norm(p) & keys for p in self.hidden):
+            self.hidden.append(target)
 
 
 @dataclass
@@ -174,7 +197,7 @@ class OCRConfig:
 
 @dataclass
 class UIConfig:
-    note_font_size: float = 9.0  # 页面 pt
+    note_font_size: float = 8.0  # 页面 pt
     note_line_height: float = 1.8
     note_rule_gap: float = 3.0  # 行线离文字底部的距离
     note_rule_color: str = "#DCDCDC"
@@ -231,10 +254,11 @@ def parse_config(raw: dict | None) -> AppConfig:
 
     cfg.library.dirs = _str_list(cfg.library.dirs)
     cfg.library.recent = _str_list(cfg.library.recent, 30)
+    cfg.library.hidden = _str_list(cfg.library.hidden)
     cfg.reader.page_gap = max(0, min(80, _as_int(cfg.reader.page_gap, 16)))
     cfg.reader.render_dpi = max(72, min(300, _as_int(cfg.reader.render_dpi, 110)))
     cfg.reader.prefetch_pages = max(0, min(5, _as_int(cfg.reader.prefetch_pages, 2)))
-    cfg.ui.note_font_size = max(6.0, min(24.0, _as_float(cfg.ui.note_font_size, 9.0)))
+    cfg.ui.note_font_size = max(6.0, min(24.0, _as_float(cfg.ui.note_font_size, 8.0)))
     cfg.ui.note_line_height = max(1.0, min(3.0, _as_float(cfg.ui.note_line_height, 1.8)))
     cfg.ui.note_rule_gap = max(1.0, min(16.0, _as_float(cfg.ui.note_rule_gap, 3.0)))
     cfg.ui.highlight_width = max(2.0, min(48.0, _as_float(cfg.ui.highlight_width, 12.0)))
@@ -245,14 +269,14 @@ def parse_config(raw: dict | None) -> AppConfig:
     ui_raw = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
     if "note_rule_gap" not in ui_raw:
         if abs(cfg.ui.note_font_size - 11.0) < 1e-6:
-            cfg.ui.note_font_size = 9.0
+            cfg.ui.note_font_size = 8.0
         if abs(cfg.ui.note_line_height - 1.6) < 1e-6:
             cfg.ui.note_line_height = 1.8
     elif (
-        abs(cfg.ui.note_font_size - 10.0) < 1e-6
+        cfg.ui.note_font_size in (9.0, 10.0)
         and abs(cfg.ui.note_line_height - 1.8) < 1e-6
     ):
-        cfg.ui.note_font_size = 9.0
+        cfg.ui.note_font_size = 8.0
     return cfg
 
 

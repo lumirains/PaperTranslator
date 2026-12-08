@@ -103,6 +103,18 @@ def _sidecar_info(path: Path) -> tuple[int, datetime | None]:
     return count, opened
 
 
+def invalidate_sidecar_cache(pdf_path: str | Path) -> None:
+    """删除便签后清掉缓存，避免再次打开时读到旧便签数。"""
+    keys = {str(pdf_path).lower()}
+    try:
+        keys.add(str(Path(pdf_path).resolve()).lower())
+    except OSError:
+        pass
+    with _SIDE_LOCK:
+        for key in keys:
+            _SIDE_CACHE.pop(key, None)
+
+
 def _build(path: Path) -> PaperEntry:
     try:
         mtime = path.stat().st_mtime
@@ -121,6 +133,7 @@ def scan_papers(
     dirs: list[str] | tuple[str, ...],
     recent: list[str] | tuple[str, ...] = (),
     max_depth: int = 1,
+    hidden: list[str] | tuple[str, ...] = (),
 ) -> list[PaperEntry]:
     """返回排好序的论文列表：最近打开优先，其余按修改时间。"""
     found: dict[str, Path] = {}
@@ -140,6 +153,21 @@ def scan_papers(
                 found.setdefault(str(path.resolve()).lower(), path)
             except OSError:
                 continue
+
+    if hidden:
+        hidden_keys: set[str] = set()
+        for item in hidden:
+            text = str(item).strip()
+            if not text:
+                continue
+            hidden_keys.add(text.lower())
+            try:
+                hidden_keys.add(str(Path(text).resolve()).lower())
+            except OSError:
+                pass
+        for key in list(found):
+            if key in hidden_keys or str(found[key]).lower() in hidden_keys:
+                found.pop(key, None)
 
     recent_order = {str(item).lower(): index for index, item in enumerate(recent)}
     entries = [_build(path) for path in found.values()]

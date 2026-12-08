@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +72,50 @@ def sidecar_dir(pdf_path: str | Path) -> Path:
     log.warning("论文目录不可写，便签改存：%s", fallback)
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
+
+
+_SIDECAR_FILES = ("notes.json", "highlights.json", "meta.json")
+
+
+def delete_sidecar(pdf_path: str | Path) -> bool:
+    """删除一篇论文的便签/荧光笔/摘要数据，不动原 PDF。
+
+    主目录（PDF 同名文件夹）只删本应用生成的文件与 images/，删空后再移除目录本身，
+    避免误删用户在同名文件夹里放的其它文件；回退目录归本应用独占，直接整目录清理。
+    """
+    removed = False
+    primary = primary_dir(pdf_path)
+    if primary.is_dir():
+        for name in _SIDECAR_FILES:
+            target = primary / name
+            if target.is_file():
+                try:
+                    target.unlink()
+                    removed = True
+                except OSError:
+                    log.warning("删除文件失败：%s", target, exc_info=True)
+        images = primary / "images"
+        if images.is_dir():
+            try:
+                shutil.rmtree(images)
+                removed = True
+            except OSError:
+                log.warning("删除图片目录失败：%s", images, exc_info=True)
+        try:
+            if not any(primary.iterdir()):
+                primary.rmdir()
+                removed = True
+        except OSError:
+            pass
+
+    fallback = fallback_dir(pdf_path)
+    if fallback.is_dir():
+        try:
+            shutil.rmtree(fallback)
+            removed = True
+        except OSError:
+            log.warning("删除回退便签目录失败：%s", fallback, exc_info=True)
+    return removed
 
 
 def is_fallback(pdf_path: str | Path) -> bool:

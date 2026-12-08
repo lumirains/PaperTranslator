@@ -17,7 +17,9 @@ from .config import (
     save_config,
 )
 from .home import HomeWindow
+from .library import invalidate_sidecar_cache
 from .logging_setup import install_excepthook
+from .notes import delete_sidecar
 from .ocr_engine import STATUS_ERROR, OcrEngine
 from .paths import CONFIG_PATH
 from .reader.window import ReaderWindow
@@ -51,6 +53,7 @@ class AppController(QObject):
         self._home.open_pdf_requested.connect(self.choose_pdf)
         self._home.settings_requested.connect(lambda: self.open_settings(False))
         self._home.paper_open_requested.connect(self.open_paper)
+        self._home.paper_remove_requested.connect(self.remove_paper)
         self._home.papers_dropped.connect(self._open_dropped)
 
     # ---------------------------------------------------------- 启动
@@ -124,6 +127,46 @@ class AppController(QObject):
 
         self._remember(pdf)
         log.info("打开论文：%s", pdf)
+
+    def _is_in_library_dirs(self, pdf: Path) -> bool:
+        try:
+            resolved = pdf.resolve()
+        except OSError:
+            resolved = pdf
+        for raw_dir in self._cfg.library.dirs:
+            text = str(raw_dir).strip()
+            if not text:
+                continue
+            try:
+                root = Path(text).resolve()
+                resolved.relative_to(root)
+                return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    def remove_paper(self, path: str) -> None:
+        """从主界面移除论文，并删除其便签/荧光笔/摘要文件（不删原 PDF）。"""
+        pdf = Path(path)
+        try:
+            key = str(pdf.resolve()).lower()
+        except OSError:
+            key = str(pdf).lower()
+
+        opened = self._readers.pop(key, None)
+        if opened is not None:
+            opened.skip_save_on_close()
+            opened.close()
+
+        delete_sidecar(pdf)
+        invalidate_sidecar_cache(pdf)
+        self._cfg.library.remove(pdf, hide=self._is_in_library_dirs(pdf))
+        try:
+            save_config(self._cfg)
+        except Exception:
+            log.warning("移除论文后保存配置失败", exc_info=True)
+        self._home.set_config(self._cfg)
+        log.info("已从列表移除论文并清除便签：%s", pdf)
 
     def _remember(self, pdf: Path) -> None:
         text = str(pdf)

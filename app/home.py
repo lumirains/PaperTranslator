@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPushButton,
     QStyle,
     QStyledItemDelegate,
@@ -52,15 +53,18 @@ class _ScanWorker(QThread):
 
     done = Signal(int, object)
 
-    def __init__(self, generation: int, dirs: list[str], recent: list[str]) -> None:
+    def __init__(
+        self, generation: int, dirs: list[str], recent: list[str], hidden: list[str]
+    ) -> None:
         super().__init__()
         self._generation = generation
         self._dirs = dirs
         self._recent = recent
+        self._hidden = hidden
 
     def run(self) -> None:  # noqa: D401
         try:
-            entries = scan_papers(self._dirs, self._recent)
+            entries = scan_papers(self._dirs, self._recent, hidden=self._hidden)
         except Exception:
             log.exception("扫描论文库失败")
             entries = None
@@ -229,6 +233,7 @@ class HomeWindow(QMainWindow):
     open_pdf_requested = Signal()
     settings_requested = Signal()
     paper_open_requested = Signal(str)
+    paper_remove_requested = Signal(str)
     papers_dropped = Signal(list)
 
     def __init__(self, cfg: AppConfig, parent: QWidget | None = None) -> None:
@@ -438,13 +443,22 @@ class HomeWindow(QMainWindow):
     def refresh(self) -> None:
         """同步刷新（走侧边文件缓存，初始化和脚本使用）。"""
         self._scan_gen += 1  # 作废还在跑的异步扫描
-        self._apply_entries(scan_papers(self._cfg.library.dirs, self._cfg.library.recent))
+        self._apply_entries(
+            scan_papers(
+                self._cfg.library.dirs,
+                self._cfg.library.recent,
+                hidden=self._cfg.library.hidden,
+            )
+        )
 
     def refresh_async(self) -> None:
         """后台扫盘再回主线程更新列表；连续触发只采用最新一次的结果。"""
         self._scan_gen += 1
         worker = _ScanWorker(
-            self._scan_gen, list(self._cfg.library.dirs), list(self._cfg.library.recent)
+            self._scan_gen,
+            list(self._cfg.library.dirs),
+            list(self._cfg.library.recent),
+            list(self._cfg.library.hidden),
         )
         worker.done.connect(self._on_scan_done)
         worker.finished.connect(lambda w=worker: self._scan_workers.discard(w))
@@ -551,6 +565,8 @@ class HomeWindow(QMainWindow):
         menu = QMenu(self)
         act_open = menu.addAction("打开")
         act_folder = menu.addAction("在资源管理器中显示")
+        menu.addSeparator()
+        act_remove = menu.addAction("删除（移除并清除便签）")
         chosen = menu.exec(self._list.viewport().mapToGlobal(pos))
         if chosen is act_open:
             self.paper_open_requested.emit(str(entry.path))
@@ -559,6 +575,23 @@ class HomeWindow(QMainWindow):
                 open_folder(entry.path.parent)
             except Exception as exc:
                 log.error("打开目录失败：%s", exc)
+        elif chosen is act_remove:
+            self._confirm_remove(entry)
+
+    def _confirm_remove(self, entry: PaperEntry) -> None:
+        detail = (
+            f"确定从列表移除《{entry.name}》吗？\n\n"
+            "将同时删除该论文的便签、荧光笔与摘要文件，不会删除原 PDF 文件。"
+        )
+        answer = QMessageBox.question(
+            self,
+            "移除论文",
+            detail,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.paper_remove_requested.emit(str(entry.path))
 
     # ---------------------------------------------------------- 拖放
     def _pdf_paths(self, event) -> list[str]:

@@ -1109,6 +1109,73 @@ def main() -> int:
         home2.close()
         app.processEvents()
 
+        print("22) 译文字号与主界面右键删除")
+        from app.config import parse_config as smoke_parse_config
+        from app.notes import delete_sidecar as smoke_delete_sidecar
+
+        check("默认译文字号已调小到 8pt", abs(SmokeConfig().ui.note_font_size - 8.0) < 1e-6)
+        migrated = smoke_parse_config(
+            {"ui": {"note_font_size": 9.0, "note_line_height": 1.8, "note_rule_gap": 3.0}}
+        )
+        check("旧配置默认 9pt 自动迁移到 8pt", abs(migrated.ui.note_font_size - 8.0) < 1e-6)
+
+        rm_dir = temp / "rm_lib"
+        rm_dir.mkdir(exist_ok=True)
+        rm_pdf = rm_dir / "removable.pdf"
+        rm_pdf.write_bytes(pdf.read_bytes())
+        NoteStore(rm_pdf).add(
+            Note(id="n_rm", page=0, rect=(10, 10, 110, 50), width=100, translated_text="待删")
+        )
+        save_meta(PaperMeta(pdf=str(rm_pdf), abstract="abs"))
+        rm_sidecar = primary_dir(rm_pdf)
+        check("删除前便签目录存在", rm_sidecar.is_dir() and (rm_sidecar / "notes.json").is_file())
+
+        rm_cfg_path = _SMOKE_APPDATA / "PaperTranslator" / "config.json"
+        rm_cfg_path.write_text(
+            json.dumps(
+                {
+                    "llm": {"provider": "mock"},
+                    "ocr": {"gpu": "off"},
+                    "library": {"dirs": [str(rm_dir)], "recent": [str(rm_pdf)]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rm_ctrl = AppController(app)
+        rm_ctrl.start()
+        rm_ctrl._home.hide()
+        rm_ctrl.open_paper(str(rm_pdf))
+        pump(app, 2.0, lambda: len(rm_ctrl._readers) == 1)
+        rm_ctrl.remove_paper(str(rm_pdf))
+        pump(app, 1.0)
+        check("移除论文自动关闭已打开的阅读器", len(rm_ctrl._readers) == 0)
+        check(
+            "便签目录已删除且原 PDF 保留",
+            not rm_sidecar.exists() and rm_pdf.is_file(),
+            f"sidecar={rm_sidecar.exists()} pdf={rm_pdf.is_file()}",
+        )
+        check("主界面列表已移除该论文", rm_ctrl._home._list.count() == 0)
+
+        # 验证主目录有用户自定义文件时不会误删用户文件
+        keep_pdf = rm_dir / "keep_extra.pdf"
+        keep_pdf.write_bytes(pdf.read_bytes())
+        NoteStore(keep_pdf).add(
+            Note(id="n_k", page=0, rect=(10, 10, 110, 50), width=100, translated_text="x")
+        )
+        extra_file = primary_dir(keep_pdf) / "user_data.txt"
+        extra_file.write_text("keep", encoding="utf-8")
+        smoke_delete_sidecar(keep_pdf)
+        check(
+            "同名文件夹有用户其它文件时只删便签文件",
+            not (primary_dir(keep_pdf) / "notes.json").exists() and extra_file.is_file(),
+        )
+
+        rm_ctrl.open_paper(str(rm_pdf))
+        pump(app, 2.0, lambda: len(rm_ctrl._readers) == 1)
+        check("再次打开已移除的论文会自动取消隐藏", str(rm_pdf) not in rm_ctrl._cfg.library.hidden)
+        rm_ctrl.quit()
+        app.processEvents()
+
         view.close()
         app.processEvents()
         print(f"\n全部通过：{len(PASSED)} 项")

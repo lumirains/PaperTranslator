@@ -186,6 +186,7 @@ class ReaderWindow(QMainWindow):
 
         self._syncing = False
         self._restored = False
+        self._skip_save_on_close = False
         self._page_index = 0
         self._shortcuts: list[QShortcut] = []
         self._meta = load_meta(self._path)
@@ -1200,9 +1201,14 @@ class ReaderWindow(QMainWindow):
         except Exception:
             log.warning("保存阅读位置失败", exc_info=True)
 
+    def skip_save_on_close(self) -> None:
+        """从论文库删除时先关窗口但不重写 meta.json，免得把刚删掉的便签目录又建回来。"""
+        self._skip_save_on_close = True
+
     def closeEvent(self, event) -> None:  # noqa: N802
         self._abort_jobs()
-        self._save_meta()
+        if not self._skip_save_on_close:
+            self._save_meta()
         self._view.close_document()
         self.closed.emit(str(self._path))
         super().closeEvent(event)
