@@ -10,7 +10,7 @@ import dataclasses
 import logging
 import threading
 import time
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -40,7 +40,12 @@ class ProviderError(Exception):
 class LLMProvider(Protocol):
     name: str
 
-    def translate(self, text: str, cancel_event: threading.Event | None = None) -> str: ...
+    def translate(
+        self,
+        text: str,
+        cancel_event: threading.Event | None = None,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> str: ...
 
 
 # ---------------------------------------------------------------- 文本清洗
@@ -79,18 +84,30 @@ class MockProvider:
     def __init__(self, delay: float = 0.5) -> None:
         self._delay = delay
 
-    def translate(self, text: str, cancel_event: threading.Event | None = None) -> str:
-        deadline = time.monotonic() + self._delay
-        while time.monotonic() < deadline:
-            if cancel_event is not None and cancel_event.is_set():
-                raise ProviderError("已取消", retryable=False)
-            time.sleep(0.05)
+    def translate(
+        self,
+        text: str,
+        cancel_event: threading.Event | None = None,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> str:
         preview = " ".join((text or "").split())[:40]
-        return (
+        full = (
             "【模拟译文】离线自检模式，未调用任何网络接口。\n\n"
             f"识别到的原文共 {len(text or '')} 个字符，开头为：{preview}…\n\n"
             "切换到真实服务只需在设置里选择 Gemini 或 DeepSeek 并填入密钥。"
         )
+        steps = 3
+        step_delay = self._delay / steps
+        for idx in range(1, steps + 1):
+            deadline = time.monotonic() + step_delay
+            while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderError("已取消", retryable=False)
+                time.sleep(0.03)
+            if on_chunk is not None and idx < steps:
+                cut = max(1, len(full) * idx // steps)
+                on_chunk(full[:cut])
+        return full
 
 
 # ---------------------------------------------------------------- 代理
@@ -109,7 +126,7 @@ class OpenAICompatProvider:
         self._temperature = float(resolved.temperature)
         self._timeout = float(resolved.timeout)
         self._max_retries = max(0, int(resolved.max_retries))
-        self._stream_internal = bool(resolved.stream_internal)
+        self._stream = bool(resolved.stream)
 
         # Clash 之类的系统代理会把 127.0.0.1 也劫走，本地模型会报连接失败
         self._proxy = proxy
@@ -159,7 +176,12 @@ class OpenAICompatProvider:
         )
 
     # ---------------------------------------------------------- 调用
-    def translate(self, text: str, cancel_event: threading.Event | None = None) -> str:
+    def translate(
+        self,
+        text: str,
+        cancel_event: threading.Event | None = None,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> str:
         messages = [
             {"role": "system", "content": self._cfg.system_prompt},
             {"role": "user", "content": text},
@@ -170,7 +192,7 @@ class OpenAICompatProvider:
             if cancel_event is not None and cancel_event.is_set():
                 raise ProviderError("已取消", False)
             try:
-                return self._request(messages, cancel_event)
+                return self._request(messages, cancel_event, on_chunk)
             except Exception as exc:
                 last_error = exc
                 retryable = _is_retryable(exc)
@@ -186,29 +208,26 @@ class OpenAICompatProvider:
 
         raise last_error or ProviderError("翻译失败", True)
 
-    def _request(self, messages: list[dict], cancel_event: threading.Event | None) -> str:
-        if self._stream_internal:
-            parts: list[str] = []
-            stream = self._client.chat.completions.create(
-                model=self._model,
-                messages=messages,
-                temperature=self._temperature,
-                stream=True,
-            )
-            for chunk in stream:
-                if cancel_event is not None and cancel_event.is_set():
-                    try:
-                        stream.close()  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                    raise ProviderError("已取消", False)
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                piece = getattr(delta, "content", None)
-                if piece:
-                    parts.append(piece)
-            return clean_translation("".join(parts))
+    def _request(
+        self,
+        messages: list[dict],
+        cancel_event: threading.Event | None,
+        on_chunk: Callable[[str], None] | None = None,
+    ) -> str:
+        if self._stream:
+            try:
+                return self._request_stream(messages, cancel_event, on_chunk)
+            except Exception as exc:
+                # 极少数自定义端点不支持 stream=True：若尚未收到内容，退回非流式重试一次
+                try:
+                    import openai
+
+                    is_bad_req = isinstance(exc, openai.BadRequestError)
+                except Exception:
+                    is_bad_req = False
+                if not is_bad_req:
+                    raise
+                log.warning("服务端拒绝流式请求，退回普通模式：%s", exc)
 
         response = self._client.chat.completions.create(
             model=self._model,
@@ -219,6 +238,48 @@ class OpenAICompatProvider:
             raise ProviderError("服务返回了空结果，请稍后重试", True)
         content = response.choices[0].message.content or ""
         result = clean_translation(content)
+        if not result:
+            raise ProviderError("服务返回了空译文，请稍后重试", True)
+        return result
+
+    def _request_stream(
+        self,
+        messages: list[dict],
+        cancel_event: threading.Event | None,
+        on_chunk: Callable[[str], None] | None,
+    ) -> str:
+        parts: list[str] = []
+        last_emit = 0.0
+        stream = self._client.chat.completions.create(
+            model=self._model,
+            messages=messages,
+            temperature=self._temperature,
+            stream=True,
+        )
+        try:
+            for chunk in stream:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderError("已取消", False)
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                piece = getattr(delta, "content", None)
+                if not piece:
+                    continue
+                parts.append(piece)
+                if on_chunk is not None:
+                    now = time.monotonic()
+                    if now - last_emit >= 0.08:
+                        partial = clean_translation("".join(parts))
+                        if partial:
+                            on_chunk(partial)
+                            last_emit = now
+        finally:
+            try:
+                stream.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        result = clean_translation("".join(parts))
         if not result:
             raise ProviderError("服务返回了空译文，请稍后重试", True)
         return result
@@ -296,6 +357,7 @@ def build_provider(cfg: AppConfig) -> LLMProvider:
 
 
 class _TranslateWorker(QThread):
+    chunk = Signal(int, str)
     done = Signal(int, str)
     error = Signal(int, str, bool)
 
@@ -309,9 +371,13 @@ class _TranslateWorker(QThread):
     def cancel(self) -> None:
         self._cancel.set()
 
+    def _on_chunk(self, partial: str) -> None:
+        if not self._cancel.is_set():
+            self.chunk.emit(self._request_id, partial)
+
     def run(self) -> None:
         try:
-            result = self._provider.translate(self._text, self._cancel)
+            result = self._provider.translate(self._text, self._cancel, on_chunk=self._on_chunk)
             if not self._cancel.is_set():
                 self.done.emit(self._request_id, result)
         except ProviderError as exc:
@@ -329,6 +395,7 @@ class _TranslateWorker(QThread):
 
 
 class TranslationService(QObject):
+    progress = Signal(int, str)  # request_id, 当前累计译文（流式增量）
     finished = Signal(int, str)
     failed = Signal(int, str, bool)  # request_id, 消息, 是否可重试
 
@@ -355,6 +422,7 @@ class TranslationService(QObject):
             return request_id
 
         worker = _TranslateWorker(request_id, provider, text)
+        worker.chunk.connect(self._on_chunk)
         worker.done.connect(self._on_done)
         worker.error.connect(self._on_error)
         worker.finished.connect(self._on_finished)
@@ -368,6 +436,9 @@ class TranslationService(QObject):
         if worker is not None and worker.isRunning():
             worker.cancel()
             self._retired.append(worker)  # 留着引用，等线程自己结束
+
+    def _on_chunk(self, request_id: int, text: str) -> None:
+        self.progress.emit(request_id, text)
 
     def _on_done(self, request_id: int, text: str) -> None:
         self.finished.emit(request_id, text)

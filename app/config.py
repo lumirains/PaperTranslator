@@ -133,7 +133,8 @@ class LLMConfig:
     timeout: float = 90.0
     max_retries: int = 2
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
-    stream_internal: bool = False
+    stream: bool = True
+    stream_internal: bool = False  # 兼容旧配置文件字段
 
     def resolved(self) -> "LLMConfig":
         """空值用预设补齐，用户手填的优先。"""

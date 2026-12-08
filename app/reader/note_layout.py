@@ -9,29 +9,60 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
-from PySide6.QtCore import QPointF
-from PySide6.QtGui import QFont, QFontMetricsF, QPainter
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 
 from .math_render import MathBox, render_math, split_math_segments
 
 _OPEN_PUNCT = frozenset("（(《「【『“‘[{")
 _CLOSE_PUNCT = frozenset("）)》」】』”’]}，。、；：！？.,;:!?%‰")
+_CODE_BG = QColor("#EFE7D6")
+_QUOTE_BAR = QColor("#C08A3A")
+
+# 行内 Markdown 标记（只在非公式文本段里匹配，不会误伤公式里的 * 或 _）
+_MD_INLINE_RE = re.compile(
+    r"`([^`\n]+)`"
+    r"|\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*"
+    r"|\*\*(?=\S)(.+?)(?<=\S)\*\*"
+    r"|__(?=\S)(.+?)(?<=\S)__"
+    r"|~~(?=\S)(.+?)(?<=\S)~~"
+    r"|\*(?=\S)([^*\n]+?)(?<=\S)\*"
+)
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$")
+_MD_BULLET_RE = re.compile(r"^[-*•]\s+(.*)$")
+_MD_QUOTE_RE = re.compile(r"^>\s*(.*)$")
 
 
-def _is_cjk(ch: str) -> bool:
-    code = ord(ch)
-    return (
-        0x4E00 <= code <= 0x9FFF
-        or 0x3400 <= code <= 0x4DBF
-        or 0x3000 <= code <= 0x303F
-        or 0xFF00 <= code <= 0xFFEF
-    )
-
-
-def _is_word_char(ch: str) -> bool:
-    return ch.isascii() and not ch.isspace() and ch not in _OPEN_PUNCT and ch not in _CLOSE_PUNCT
+def parse_markdown_runs(
+    text: str, default_bold: bool = False
+) -> list[tuple[str, bool, bool, bool, bool]]:
+    """把行内 Markdown 切成 [(文本, bold, italic, code, strike)]。"""
+    if not text:
+        return []
+    runs: list[tuple[str, bool, bool, bool, bool]] = []
+    pos = 0
+    for match in _MD_INLINE_RE.finditer(text):
+        if match.start() > pos:
+            runs.append((text[pos : match.start()], default_bold, False, False, False))
+        if match.group(1) is not None:
+            runs.append((match.group(1), default_bold, False, True, False))
+        elif match.group(2) is not None:
+            runs.append((match.group(2), True, True, False, False))
+        elif match.group(3) is not None:
+            runs.append((match.group(3), True, False, False, False))
+        elif match.group(4) is not None:
+            runs.append((match.group(4), True, False, False, False))
+        elif match.group(5) is not None:
+            runs.append((match.group(5), default_bold, False, False, True))
+        elif match.group(6) is not None:
+            runs.append((match.group(6), default_bold, True, False, False))
+        pos = match.end()
+    if pos < len(text):
+        runs.append((text[pos:], default_bold, False, False, False))
+    return runs
 
 
 @dataclass
@@ -41,6 +72,10 @@ class _Atom:
     text: str = ""
     math: MathBox | None = None
     math_scale: float = 1.0
+    bold: bool = False
+    italic: bool = False
+    code: bool = False
+    strike: bool = False
 
 
 @dataclass
@@ -55,6 +90,10 @@ class LayoutLine:
     baseline_y: float  # 4x 空间坐标
     rule_y: float  # 页面 pt 坐标（直接画横线用）
     is_display_math: bool = False
+    is_quote: bool = False
+    quote_x: float = 0.0
+    ascent_px: float = 0.0
+    descent_px: float = 0.0
 
 
 @dataclass
@@ -65,9 +104,44 @@ class NoteLayoutResult:
     glyph_height: float
     total_height: float  # 不含上下 PAD_Y 与重试按钮的纯内容高度（pt）
     has_math: bool = False
+    has_markdown: bool = False
 
 
-def _tokenize_text(text: str, metrics: QFontMetricsF) -> list[_Atom]:
+def _styled_font(base: QFont, bold: bool, italic: bool, code: bool) -> QFont:
+    if not bold and not italic and not code:
+        return base
+    font = QFont(base)
+    if code:
+        font.setFamily("Consolas")
+        font.setPixelSize(max(6, int(round(base.pixelSize() * 0.94))))
+    if bold:
+        font.setBold(True)
+    if italic:
+        font.setItalic(True)
+    return font
+
+
+def _tokenize_text(
+    text: str,
+    metrics: QFontMetricsF,
+    bold: bool = False,
+    italic: bool = False,
+    code: bool = False,
+    strike: bool = False,
+) -> list[_Atom]:
+    if code:
+        pad = max(2.0, metrics.height() * 0.18)
+        return [
+            _Atom(
+                "word",
+                metrics.horizontalAdvance(text) + 2 * pad,
+                text,
+                bold=bold,
+                italic=italic,
+                code=True,
+                strike=strike,
+            )
+        ]
     atoms: list[_Atom] = []
     i = 0
     n = len(text)
@@ -77,14 +151,18 @@ def _tokenize_text(text: str, metrics: QFontMetricsF) -> list[_Atom]:
         if ch.isspace():
             while i < n and text[i].isspace():
                 i += 1
-            atoms.append(_Atom("space", space_w, " "))
+            atoms.append(_Atom("space", space_w, " ", bold=bold, italic=italic, strike=strike))
             continue
         if ch in _OPEN_PUNCT:
-            atoms.append(_Atom("open", metrics.horizontalAdvance(ch), ch))
+            atoms.append(
+                _Atom("open", metrics.horizontalAdvance(ch), ch, bold=bold, italic=italic, strike=strike)
+            )
             i += 1
             continue
         if ch in _CLOSE_PUNCT:
-            atoms.append(_Atom("close", metrics.horizontalAdvance(ch), ch))
+            atoms.append(
+                _Atom("close", metrics.horizontalAdvance(ch), ch, bold=bold, italic=italic, strike=strike)
+            )
             i += 1
             continue
         if _is_word_char(ch):
@@ -92,12 +170,20 @@ def _tokenize_text(text: str, metrics: QFontMetricsF) -> list[_Atom]:
             while i < n and _is_word_char(text[i]):
                 i += 1
             word = text[start:i]
-            atoms.append(_Atom("word", metrics.horizontalAdvance(word), word))
+            atoms.append(
+                _Atom("word", metrics.horizontalAdvance(word), word, bold=bold, italic=italic, strike=strike)
+            )
             continue
         # 汉字或其它独立符号：单字切分以便行尾均匀对齐
-        atoms.append(_Atom("cjk", metrics.horizontalAdvance(ch), ch))
+        atoms.append(
+            _Atom("cjk", metrics.horizontalAdvance(ch), ch, bold=bold, italic=italic, strike=strike)
+        )
         i += 1
     return atoms
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isascii() and not ch.isspace() and ch not in _OPEN_PUNCT and ch not in _CLOSE_PUNCT
 
 
 def _group_clusters(atoms: list[_Atom]) -> list[list[_Atom]]:
@@ -131,14 +217,38 @@ def _split_long_word(atom: _Atom, max_w: float, metrics: QFontMetricsF) -> list[
     for ch in atom.text:
         cw = metrics.horizontalAdvance(ch)
         if cur and cur_w + cw > max_w:
-            chunks.append([_Atom("word", cur_w, cur)])
+            chunks.append(
+                [
+                    _Atom(
+                        "word",
+                        cur_w,
+                        cur,
+                        bold=atom.bold,
+                        italic=atom.italic,
+                        code=atom.code,
+                        strike=atom.strike,
+                    )
+                ]
+            )
             cur = ch
             cur_w = cw
         else:
             cur += ch
             cur_w += cw
     if cur:
-        chunks.append([_Atom("word", cur_w, cur)])
+        chunks.append(
+            [
+                _Atom(
+                    "word",
+                    cur_w,
+                    cur,
+                    bold=atom.bold,
+                    italic=atom.italic,
+                    code=atom.code,
+                    strike=atom.strike,
+                )
+            ]
+        )
     return chunks
 
 
@@ -278,14 +388,30 @@ def layout_note_text(
     scaled_x = pad_x * scale
     paragraphs = (text or "").replace("\r\n", "\n").split("\n")
 
+    font_cache: dict[tuple[bool, bool, bool], tuple[QFont, QFontMetricsF]] = {
+        (False, False, False): (font, metrics)
+    }
+
+    def get_font_metrics(bold: bool, italic: bool, code: bool) -> tuple[QFont, QFontMetricsF]:
+        key = (bold, italic, code)
+        pair = font_cache.get(key)
+        if pair is None:
+            f = _styled_font(font, bold, italic, code)
+            pair = (f, QFontMetricsF(f))
+            font_cache[key] = pair
+        return pair
+
     result_lines: list[LayoutLine] = []
     cursor_y = pad_y  # 页面 pt 坐标下的当前行顶
     has_math = False
+    has_markdown = False
 
     def emit_line(
         atoms: list[_Atom],
         do_justify: bool,
         display_math: bool = False,
+        indent_px: float = 0.0,
+        is_quote: bool = False,
     ) -> None:
         nonlocal cursor_y
         max_asc = ascent_px
@@ -298,12 +424,14 @@ def layout_note_text(
         extra_bot = max(0.0, (max_desc - descent_px) / scale)
         line_h = spacing + extra_top + extra_bot
 
+        line_x = scaled_x + indent_px
+        line_w = max(20.0 * scale, scaled_w - indent_px)
         if display_math and atoms:
             w = sum(a.width for a in atoms)
-            start = scaled_x + max(0.0, (scaled_w - w) / 2.0)
-            placed = _place_line(atoms, start, scaled_w, justify=False, space_w=space_w)
+            start = line_x + max(0.0, (line_w - w) / 2.0)
+            placed = _place_line(atoms, start, line_w, justify=False, space_w=space_w)
         else:
-            placed = _place_line(atoms, scaled_x, scaled_w, justify=do_justify, space_w=space_w)
+            placed = _place_line(atoms, line_x, line_w, justify=do_justify, space_w=space_w)
 
         baseline_pt = cursor_y + extra_top + ascent_px / scale
         rule_pt = cursor_y + extra_top + base_rule_offset + extra_bot
@@ -313,6 +441,10 @@ def layout_note_text(
                 baseline_y=baseline_pt * scale,
                 rule_y=rule_pt,
                 is_display_math=display_math,
+                is_quote=is_quote,
+                quote_x=scaled_x + 2.0 * scale,
+                ascent_px=ascent_px,
+                descent_px=descent_px,
             )
         )
         cursor_y += line_h
@@ -322,30 +454,70 @@ def layout_note_text(
             emit_line([], do_justify=False)
             continue
 
-        segments = split_math_segments(paragraph)
+        default_bold = False
+        indent_px = 0.0
+        is_quote = False
+        body_para = paragraph
+        if justify:  # 仅对正常译文解析块级 Markdown，报错/加载提示原样显示
+            m_head = _MD_HEADING_RE.match(paragraph)
+            m_bul = _MD_BULLET_RE.match(paragraph) if m_head is None else None
+            m_quo = _MD_QUOTE_RE.match(paragraph) if m_head is None and m_bul is None else None
+            if m_head is not None:
+                body_para = m_head.group(1)
+                default_bold = True
+                has_markdown = True
+            elif m_bul is not None:
+                body_para = "• " + m_bul.group(1)
+                indent_px = 4.0 * scale
+                has_markdown = True
+            elif m_quo is not None:
+                body_para = m_quo.group(1)
+                indent_px = 8.0 * scale
+                is_quote = True
+                has_markdown = True
+
+        segments = split_math_segments(body_para)
         inline_atoms: list[_Atom] = []
+        avail_w = max(20.0 * scale, scaled_w - indent_px)
 
         def flush_inline() -> None:
             if not inline_atoms:
                 return
-            wrapped = _wrap_atoms(inline_atoms, scaled_w, metrics)
+            wrapped = _wrap_atoms(inline_atoms, avail_w, metrics)
             for idx, line_atoms in enumerate(wrapped):
                 is_last = idx == len(wrapped) - 1
-                emit_line(line_atoms, do_justify=justify and not is_last)
+                emit_line(
+                    line_atoms,
+                    do_justify=justify and not is_last,
+                    indent_px=indent_px,
+                    is_quote=is_quote,
+                )
             inline_atoms.clear()
 
         for kind, content in segments:
             if kind == "text":
-                inline_atoms.extend(_tokenize_text(content, metrics))
+                if justify:
+                    runs = parse_markdown_runs(content, default_bold=default_bold)
+                else:
+                    runs = [(content, False, False, False, False)]
+                for piece, bold, italic, code, strike in runs:
+                    if bold or italic or code or strike:
+                        has_markdown = True
+                    _f, fm = get_font_metrics(bold, italic, code)
+                    inline_atoms.extend(
+                        _tokenize_text(
+                            piece, fm, bold=bold, italic=italic, code=code, strike=strike
+                        )
+                    )
                 continue
 
             has_math = True
             box = render_math(content, font_size * scale)
-            m_scale = min(1.0, scaled_w / box.width) if box.width > scaled_w and box.width > 0 else 1.0
+            m_scale = min(1.0, avail_w / box.width) if box.width > avail_w and box.width > 0 else 1.0
             atom = _Atom("math", box.width * m_scale, text=content, math=box, math_scale=m_scale)
             if kind == "display":
                 flush_inline()
-                emit_line([atom], do_justify=False, display_math=True)
+                emit_line([atom], do_justify=False, display_math=True, indent_px=indent_px)
             else:
                 inline_atoms.append(atom)
         flush_inline()
@@ -360,6 +532,7 @@ def layout_note_text(
         glyph_height=glyph_height,
         total_height=max(spacing, cursor_y - pad_y),
         has_math=has_math,
+        has_markdown=has_markdown,
     )
 
 
@@ -369,11 +542,30 @@ def paint_note_layout(
     font: QFont,
     scale: float,
 ) -> None:
-    """在 scale 倍坐标系下把所有文字和矢量公式绘出。"""
+    """在 scale 倍坐标系下把所有文字（含 Markdown 样式）和矢量公式绘出。"""
     painter.save()
     painter.scale(1.0 / scale, 1.0 / scale)
+    styled_cache: dict[tuple[bool, bool, bool], QFont] = {(False, False, False): font}
+    text_pen = painter.pen()
+
     for line in layout.lines:
         base_y = line.baseline_y
+        if line.is_quote:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(_QUOTE_BAR)
+            painter.drawRoundedRect(
+                QRectF(
+                    line.quote_x,
+                    base_y - line.ascent_px * 0.9,
+                    2.0 * scale,
+                    (line.ascent_px + line.descent_px) * 0.95,
+                ),
+                1.0 * scale,
+                1.0 * scale,
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(text_pen)
+
         for placed in line.items:
             atom = placed.atom
             if atom.math is not None:
@@ -386,6 +578,35 @@ def paint_note_layout(
                 else:
                     atom.math.draw(painter, placed.x, base_y)
             elif atom.text and atom.kind != "space":
-                painter.setFont(font)
-                painter.drawText(QPointF(placed.x, base_y), atom.text)
+                key = (atom.bold, atom.italic, atom.code)
+                f = styled_cache.get(key)
+                if f is None:
+                    f = _styled_font(font, *key)
+                    styled_cache[key] = f
+                if atom.code:
+                    fm = QFontMetricsF(f)
+                    pad = max(2.0, fm.height() * 0.18)
+                    pill = QRectF(
+                        placed.x,
+                        base_y - fm.ascent() * 0.96,
+                        atom.width,
+                        fm.height() * 0.96,
+                    )
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(_CODE_BG)
+                    painter.drawRoundedRect(pill, 2.5 * scale, 2.5 * scale)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(text_pen)
+                    painter.setFont(f)
+                    painter.drawText(QPointF(placed.x + pad, base_y), atom.text)
+                else:
+                    painter.setFont(f)
+                    painter.drawText(QPointF(placed.x, base_y), atom.text)
+                if atom.strike:
+                    strike_y = base_y - line.ascent_px * 0.34
+                    painter.setPen(QPen(text_pen.color(), max(1.0, 0.7 * scale)))
+                    painter.drawLine(
+                        QPointF(placed.x, strike_y), QPointF(placed.x + atom.width, strike_y)
+                    )
+                    painter.setPen(text_pen)
     painter.restore()

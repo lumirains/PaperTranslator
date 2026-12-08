@@ -809,6 +809,9 @@ class ReaderWindow(QMainWindow):
     def _start_translation(self, job: _Job) -> None:
         abstract = load_meta(self._path).abstract  # 每次取最新，方便手改 meta.json
         service = TranslationService(self)
+        service.progress.connect(
+            lambda _rid, partial, current=job: self._on_translate_progress(current, partial)
+        )
         service.finished.connect(
             lambda _rid, translated, current=job: self._on_translated(current, translated)
         )
@@ -819,6 +822,12 @@ class ReaderWindow(QMainWindow):
         )
         job.service = service
         service.translate(job.source_text, self._cfg, abstract=abstract)
+
+    def _on_translate_progress(self, job: _Job, partial: str) -> None:
+        if job.job_id not in self._jobs:
+            return
+        if job.note_item is not None and partial:
+            job.note_item.set_text(partial, "streaming")
 
     def _on_ocr_failed(self, request_id: int, message: str) -> None:
         entry = self._ocr_jobs.pop(request_id, None)

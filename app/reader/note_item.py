@@ -167,7 +167,7 @@ class NoteItem(QGraphicsObject):
             line_ratio=self._line_ratio,
             rule_gap=self._rule_gap,
             scale=TEXT_SCALE,
-            justify=(state == "ok"),
+            justify=(state in ("ok", "streaming")),
         )
 
         extra = RETRY_GAP + RETRY_H if state == "error" else 0.0
@@ -243,7 +243,7 @@ class NoteItem(QGraphicsObject):
                     continue
                 painter.drawLine(QPointF(left, line.rule_y), QPointF(right, line.rule_y))
 
-        if self._state == "ok":
+        if self._state in ("ok", "streaming"):
             color = NOTE_TEXT
         elif self._state == "loading":
             color = NOTE_TEXT_DIM

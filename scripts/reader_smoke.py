@@ -1299,6 +1299,62 @@ def main() -> int:
         z_win.close()
         app.processEvents()
 
+        print("24) Markdown 渲染与流式输出")
+        from app.reader.note_layout import parse_markdown_runs
+        from app.translator import TranslationService as SmokeService
+
+        runs = parse_markdown_runs("含 **粗体**、*斜体*、`code` 与 ~~删除线~~")
+        check(
+            "行内 Markdown 解析粗体/斜体/代码/删除线",
+            any(t == "粗体" and b for t, b, _i, _c, _s in runs)
+            and any(t == "斜体" and it for t, _b, it, _c, _s in runs)
+            and any(t == "code" and c for t, _b, _i, c, _s in runs)
+            and any(t == "删除线" and st for t, _b, _i, _c, st in runs),
+            str(runs),
+        )
+        md_win = SmokeReader(pdf, z_cfg)
+        md_win.resize(1000, 800)
+        md_win.show()
+        pump(app, 0.5)
+        md_note = Note(
+            id="n_md",
+            page=0,
+            rect=(60.0, 260.0, 300.0, 340.0),
+            width=240.0,
+            translated_text="## 核心结论\n- 支持 **加粗** 与 `LoRA` 渲染\n> 公式里 $a * b$ 不受斜体干扰",
+        )
+        md_item = md_win._add_note_item(md_note, saved=False)
+        check(
+            "便签同时渲染 Markdown 与公式",
+            md_item is not None
+            and md_item._note_layout is not None
+            and md_item._note_layout.has_markdown
+            and md_item._note_layout.has_math,
+        )
+        md_img = QImage(320, 200, QImage.Format.Format_ARGB32)
+        md_img.fill(0)
+        mdp = QPainter(md_img)
+        if md_item is not None:
+            md_item.paint(mdp, None, None)
+        mdp.end()
+        check("含 Markdown 便签离屏绘制成功", not md_img.isNull())
+        md_win.close()
+        app.processEvents()
+
+        stream_chunks: list[str] = []
+        stream_done: list[str] = []
+        stream_svc = SmokeService()
+        stream_svc.progress.connect(lambda _rid, txt: stream_chunks.append(txt))
+        stream_svc.finished.connect(lambda _rid, txt: stream_done.append(txt))
+        stream_svc.translate("Hello streaming world", z_cfg)
+        finished_stream = pump(app, 5.0, lambda: bool(stream_done))
+        check(
+            "翻译服务流式输出增量回传",
+            finished_stream and len(stream_chunks) >= 2 and len(stream_chunks[0]) < len(stream_done[0]),
+            f"{len(stream_chunks)} 段增量",
+        )
+        stream_svc.shutdown()
+
         view.close()
         app.processEvents()
         print(f"\n全部通过：{len(PASSED)} 项")
