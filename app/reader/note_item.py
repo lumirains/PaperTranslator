@@ -10,12 +10,13 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QTextLayout, QTextOption
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject, QMenu
 
 from ..config import UIConfig
 from ..notes import Note
 from ..ui_theme import FONT_FAMILY
+from .note_layout import NoteLayoutResult, layout_note_text, paint_note_layout
 from .page_item import PageItem
 
 NOTE_BG = QColor("#FFFDF7")
@@ -73,8 +74,8 @@ class NoteItem(QGraphicsObject):
         self._line_count = 1
         self._spacing = self._font_size * self._line_ratio
         self._glyph_height = self._font_size
-        self._layouts: list[QTextLayout] = []
-        self._layout = QTextLayout("", self._make_font())
+        self._text_font = self._make_font(TEXT_SCALE)
+        self._note_layout: NoteLayoutResult | None = None
         self._hovered = False
         self._dragging = False
         self._drag_offset = QPointF()
@@ -155,55 +156,29 @@ class NoteItem(QGraphicsObject):
 
     def rebuild(self, text: str, state: str) -> None:
         font = self._make_font(TEXT_SCALE)
-        option = QTextOption()
-        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        # 译文启用两端对齐，段落末行自动保持左对齐；加载/报错短提示保持左对齐
-        if state == "ok":
-            option.setAlignment(Qt.AlignmentFlag.AlignJustify)
-        else:
-            option.setAlignment(Qt.AlignmentFlag.AlignLeft)
-
         content_width = max(20.0, self._width - 2 * PAD_X)
-        metrics = QFontMetricsF(font)
-        glyph_height = metrics.height() / TEXT_SCALE
-        # 行距至少能塞下「文字 + 线距 + 一点余量」，否则线会贴到下一行
-        spacing = max(
-            self._font_size * self._line_ratio,
-            glyph_height + self._rule_gap + 1.5,
+        result = layout_note_text(
+            text or "",
+            font,
+            content_width=content_width,
+            pad_x=PAD_X,
+            pad_y=PAD_Y,
+            font_size=self._font_size,
+            line_ratio=self._line_ratio,
+            rule_gap=self._rule_gap,
+            scale=TEXT_SCALE,
+            justify=(state == "ok"),
         )
-
-        # 按段落拆成多个 QTextLayout：硬换行处正常分段，段落末行不会被强行拉散
-        paragraphs = (text or "").replace("\r\n", "\n").split("\n")
-        layouts: list[QTextLayout] = []
-        count = 0
-        scaled_width = content_width * TEXT_SCALE
-        scaled_x = PAD_X * TEXT_SCALE
-        for paragraph in paragraphs:
-            if not paragraph:
-                count += 1
-                continue
-            layout = QTextLayout(paragraph, font)
-            layout.setTextOption(option)
-            layout.beginLayout()
-            while True:
-                line = layout.createLine()
-                if not line.isValid():
-                    break
-                line.setLineWidth(scaled_width)
-                line.setPosition(QPointF(scaled_x, (PAD_Y + count * spacing) * TEXT_SCALE))
-                count += 1
-            layout.endLayout()
-            layouts.append(layout)
 
         extra = RETRY_GAP + RETRY_H if state == "error" else 0.0
 
         self.prepareGeometryChange()
-        self._layouts = layouts
-        self._layout = layouts[0] if layouts else QTextLayout("", font)
-        self._line_count = max(1, count)
-        self._spacing = spacing
-        self._glyph_height = glyph_height
-        self._height = PAD_Y * 2 + self._line_count * spacing + extra
+        self._text_font = font
+        self._note_layout = result
+        self._line_count = max(1, result.line_count)
+        self._spacing = result.spacing
+        self._glyph_height = result.glyph_height
+        self._height = PAD_Y * 2 + result.total_height + extra
         self._retry_rect = (
             QRectF(PAD_X, self._height - PAD_Y - RETRY_H, RETRY_W, RETRY_H)
             if state == "error"
@@ -259,14 +234,14 @@ class NoteItem(QGraphicsObject):
                 QRectF(12.0, 0.5, max(8.0, self._width - 24.0), 2.5), 1.2, 1.2
             )
 
-        if self._state != "error" and self._line_count > 0:
+        if self._state != "error" and self._note_layout is not None:
             painter.setPen(QPen(self._rule_color, 0.8))
-            offset = min(self._glyph_height + self._rule_gap, self._spacing - 1.0)
             left = PAD_X
             right = self._width - PAD_X
-            for index in range(self._line_count):
-                y = PAD_Y + index * self._spacing + offset
-                painter.drawLine(QPointF(left, y), QPointF(right, y))
+            for line in self._note_layout.lines:
+                if line.is_display_math:
+                    continue
+                painter.drawLine(QPointF(left, line.rule_y), QPointF(right, line.rule_y))
 
         if self._state == "ok":
             color = NOTE_TEXT
@@ -275,12 +250,8 @@ class NoteItem(QGraphicsObject):
         else:
             color = NOTE_TEXT_ERROR
         painter.setPen(color)
-        if self._layouts:
-            painter.save()
-            painter.scale(1.0 / TEXT_SCALE, 1.0 / TEXT_SCALE)
-            for layout in self._layouts:
-                layout.draw(painter, QPointF(0.0, 0.0))
-            painter.restore()
+        if self._note_layout is not None:
+            paint_note_layout(painter, self._note_layout, self._text_font, TEXT_SCALE)
 
         if self._state == "error" and not self._retry_rect.isNull():
             painter.setBrush(Qt.BrushStyle.NoBrush)

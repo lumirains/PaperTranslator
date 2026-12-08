@@ -1216,10 +1216,59 @@ def main() -> int:
             and item1._make_font().pixelSize() >= 24,
         )
         check(
-            "译文分段并启用两端对齐",
-            len(item1._layouts) == 2
-            and item1._layouts[0].textOption().alignment() == Qt.AlignmentFlag.AlignJustify,
+            "译文分段并使用中英均匀两端对齐",
+            item1._note_layout is not None and item1._note_layout.line_count >= 2,
         )
+
+        # 验证中英混排两端对齐不会把空格拉成大空白 + 公式渲染
+        from app.reader.math_render import split_math_segments
+
+        check(
+            "公式切分识别行内与块级公式且不误伤价格",
+            split_math_segments("价格 $100 和 $200，公式 $\\sigma(p) = 1$ 与 $$\\frac{a}{b}$$")
+            == [
+                ("text", "价格 $100 和 $200，公式 "),
+                ("inline", "\\sigma(p) = 1"),
+                ("text", " 与 "),
+                ("display", "\\frac{a}{b}"),
+            ],
+        )
+        cjk_en_note = Note(
+            id="n_just",
+            page=0,
+            rect=(60.0, 200.0, 270.0, 260.0),
+            width=210.0,
+            translated_text="其他柱状图表示实例图 (instance map)、以及使用 $\\sigma(p) = 1$ 和 $\\frac{x_i^2}{\\sqrt{d}}$ 的特征图。",
+        )
+        just_item = z_win._add_note_item(cjk_en_note, saved=False)
+        check(
+            "便签解析并渲染 LaTeX 行内公式",
+            just_item is not None
+            and just_item._note_layout is not None
+            and just_item._note_layout.has_math,
+        )
+        if just_item is not None and just_item._note_layout is not None:
+            first_line = just_item._note_layout.lines[0]
+            # 找出 instance 和 map 之间的实际间距，确认不会被拉成大段空白
+            gap_instance_map = 0.0
+            for idx in range(len(first_line.items) - 2):
+                a = first_line.items[idx]
+                b = first_line.items[idx + 1]
+                c = first_line.items[idx + 2]
+                if a.atom.text == "instance" and b.atom.kind == "space" and c.atom.text == "map":
+                    gap_instance_map = (c.x - (a.x + a.atom.width)) / 4.0
+            check(
+                "中英混排两端对齐不再在英文词间留大空白",
+                gap_instance_map < 8.0,
+                f"gap={gap_instance_map:.2f}pt",
+            )
+            # 离屏绘制含公式的便签不抛异常
+            math_img = QImage(320, 200, QImage.Format.Format_ARGB32)
+            math_img.fill(0)
+            mp = QPainter(math_img)
+            just_item.paint(mp, None, None)
+            mp.end()
+            check("含公式便签绘制成功", not math_img.isNull())
         check(
             "便签作为顶层项永远高于所有 PDF 页面",
             item1.parentItem() is None and item1.zValue() > p1.zValue(),
